@@ -1283,14 +1283,29 @@ def _build_ec2_service(inst, scenario_key, region, region_name):
         pricing_value = {'selectedOption': 'on-demand', 'term': '1 year', 'utilizationValue': '100', 'utilizationUnit': '%Utilized/Month'}
         pricing_label = 'On-Demand Utilization: 100 %Utilized/Month'
 
-    # Estimate monthly cost (no live pricing — use RI factor model)
-    od_rate = float(inst.get('od_price_per_hr', 0) or 0)
+    # Use actual prices from MongoDB (stored in vm_snapshot at run time).
+    # od_price_per_hr is the real On-Demand hourly rate — always accurate.
+    # selected_price_per_hr is the amortized RI rate for the purchase_key the
+    # user chose; we use it directly when the scenario matches, and fall back
+    # to RI factor approximation for other scenarios.
+    od_rate  = float(inst.get('od_price_per_hr', 0) or 0)
+    sel_rate = float(inst.get('selected_price_per_hr', 0) or 0) or od_rate
+    sel_key  = str(inst.get('purchase_key', '') or '')
     ebs_monthly = ebs_gb * EC2_TCO_EBS_GB_MONTH_RATE.get(ebs_type, 0.08)
+
     if scenario_key == 'on_demand':
         monthly = round(od_rate * 730 + ebs_monthly, 2)
-    else:
-        factor_key = '3yr|No Upfront' if scenario_key == 'sp_3yr' else '1yr|No Upfront'
-        monthly = round(od_rate * EC2_TCO_RI_FACTOR[factor_key] * 730 + ebs_monthly, 2)
+    elif scenario_key == 'sp_1yr':
+        if sel_key in ('1yr_no_upfront', '1yr_partial_upfront', '1yr_all_upfront'):
+            # exact price from run
+            monthly = round(sel_rate * 730 + ebs_monthly, 2)
+        else:
+            monthly = round(od_rate * EC2_TCO_RI_FACTOR['1yr|No Upfront'] * 730 + ebs_monthly, 2)
+    else:  # sp_3yr
+        if sel_key in ('3yr_no_upfront', '3yr_partial_upfront', '3yr_all_upfront'):
+            monthly = round(sel_rate * 730 + ebs_monthly, 2)
+        else:
+            monthly = round(od_rate * EC2_TCO_RI_FACTOR['3yr|No Upfront'] * 730 + ebs_monthly, 2)
 
     return {
         'serviceCode': 'ec2Enhancement',
@@ -2358,23 +2373,67 @@ def handle_start_run(data):
             report_path.write_text(html_report, encoding='utf-8')
 
             # ── Step 9: Save client record ────────────────────────────────────
-            # Build a compact VM snapshot for the Calculator payload builder
+            # Build a compact VM snapshot for the Calculator payload builder.
+            # We look up the true On-Demand hourly price for each instance type
+            # so the calculator can compute all three scenarios accurately,
+            # independent of whichever purchase_key the user chose for this run.
+            _od_price_cache = {}
+            def _get_od_price(inst_type, os_str, ten_str):
+                key = (inst_type, os_str, ten_str)
+                if key in _od_price_cache:
+                    return _od_price_cache[key]
+                try:
+                    tenancy_q = 'Dedicated' if 'dedicated' in str(ten_str).lower() else 'Shared'
+                    _os_norm = str(os_str or 'Linux')
+                    if 'windows' in _os_norm.lower():
+                        _os_q = 'Windows'
+                    elif 'rhel' in _os_norm.lower() or 'red hat' in _os_norm.lower():
+                        _os_q = 'RHEL'
+                    elif 'suse' in _os_norm.lower():
+                        _os_q = 'SUSE'
+                    else:
+                        _os_q = 'Linux'
+                    result = list(aws_coll.aggregate([
+                        {'$match': {
+                            'Instance Type': inst_type,
+                            'TermType': 'OnDemand',
+                            'Operating System': _os_q,
+                            'Tenancy': tenancy_q,
+                        }},
+                        {'$addFields': {'PriceNumeric': {'$toDouble': '$PricePerUnit'}}},
+                        {'$sort': {'PriceNumeric': 1}},
+                        {'$limit': 1},
+                        {'$project': {'PricePerUnit': 1, '_id': 0}},
+                    ], allowDiskUse=True))
+                    price = float(result[0]['PricePerUnit']) if result else 0.0
+                except Exception:
+                    price = 0.0
+                _od_price_cache[key] = price
+                return price
+
             _vm_snapshot = []
             for i, row in enumerate(records):
                 inst_type = aws_insts[i] if i < len(aws_insts) else None
                 if not inst_type:
                     continue
-                od_ph = ph_list[i] if i < len(ph_list) else None
+                os_str  = str(row.get('Operating System', 'Linux') or 'Linux')
+                ten_str = str(row.get('Tenancy', 'Shared') or 'Shared')
+                od_ph   = _get_od_price(inst_type, os_str, ten_str)
+                # Also store the actual purchased price so the calculator can
+                # use it verbatim for the scenario that matches this run's purchase_key
+                selected_ph = ph_list[i] if i < len(ph_list) else None
                 _vm_snapshot.append({
-                    'hostname':      str(row.get('VM Name', '') or row.get('Hostname', '') or f'VM-{i+1}'),
-                    'instance_type': str(inst_type),
-                    'os':            str(row.get('Operating System', 'Linux') or 'Linux'),
-                    'tenancy':       str(row.get('Tenancy', 'Shared') or 'Shared'),
-                    'quantity':      1,
-                    'ebs_type':      'gp3',
-                    'ebs_gb':        100,
-                    'od_price_per_hr': float(od_ph) if od_ph else 0.0,
-                    'app_name':      str(row.get('Group', '') or row.get('Application', '') or 'Rehost'),
+                    'hostname':            str(row.get('VM Name', '') or row.get('Hostname', '') or f'VM-{i+1}'),
+                    'instance_type':       str(inst_type),
+                    'os':                  os_str,
+                    'tenancy':             ten_str,
+                    'quantity':            1,
+                    'ebs_type':            'gp3',
+                    'ebs_gb':              100,
+                    'od_price_per_hr':     od_ph,
+                    'selected_price_per_hr': float(selected_ph) if selected_ph else od_ph,
+                    'purchase_key':        purchase_key,
+                    'app_name':            str(row.get('Group', '') or row.get('Application', '') or 'Rehost'),
                 })
 
             _bulk_files_list = bulk_files if len(records) > 4000 else [bulk_fn]
