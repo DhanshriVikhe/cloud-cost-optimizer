@@ -653,18 +653,14 @@ def resolve_target_dims(calc_mode, vcpu, memory):
 
 
 
-# ── Purchasing option → Bulk Import label (Reserved Instance format) ──────────
-# Uses "Reserved Instance" labels — these match the TermType/LeaseContractLength/
-# PurchaseOption terms stored in MongoDB. The old "Compute Savings Plan" labels
-# caused cost discrepancies because CSP and RI have different discount rates;
-# using RI labels ensures the Calculator bulk import prices match the optimizer.
+# ── Purchasing option → Bulk Import label (Compute Savings Plan format) ───────
 BULK_PURCHASE_MAP = {
-    "3yr_no_upfront":      "3 Yr No Upfront Reserved Instance",
-    "3yr_partial_upfront": "3 Yr Partial Upfront Reserved Instance",
-    "3yr_all_upfront":     "3 Yr All Upfront Reserved Instance",
-    "1yr_no_upfront":      "1 Yr No Upfront Reserved Instance",
-    "1yr_partial_upfront": "1 Yr Partial Upfront Reserved Instance",
-    "1yr_all_upfront":     "1 Yr All Upfront Reserved Instance",
+    "3yr_no_upfront":      "3 Yr No Upfront Compute Savings Plan",
+    "3yr_partial_upfront": "3 Yr Partial Upfront Compute Savings Plan",
+    "3yr_all_upfront":     "3 Yr All Upfront Compute Savings Plan",
+    "1yr_no_upfront":      "1 Yr No Upfront Compute Savings Plan",
+    "1yr_partial_upfront": "1 Yr Partial Upfront Compute Savings Plan",
+    "1yr_all_upfront":     "1 Yr All Upfront Compute Savings Plan",
     "on_demand":           "On-Demand",
 }
 
@@ -856,81 +852,229 @@ def generate_bulk_import(records, aws_insts, aws_region, purchase_key, out_path,
 # Playwright/Selenium/REST-based SMC uploader will consume — each service is
 # a plain dict, so the whole list is already JSON-serializable as-is.
 
-def build_aws_smc_services(records):
+def build_aws_smc_services(records, suggested_top_group=None, ec2_group_name=None):
     """
     Discover AWS services required for this migration from the raw input
-    records (same field names used throughout the AWS pipeline: 'Pre
-    Installed S/W', 'Production Servers').
+    records. Reads mapped service columns ('Type', 'DB Engine', 'DB Type',
+    'Mapped DB service', 'Pre Installed S/W', 'Storage in GB') to populate
+    all relevant non-EC2 services into the SMC.
 
     Returns a list of dicts: {'Service Group', 'Service', 'Quantity',
-    'placeholder'} — conversion-ready for JSON (no custom objects, no
-    non-serializable fields).
+    'placeholder', 'Group', 'EC2 Group', 'Storage GB'}.
     """
     total_vms  = len(records)
-    sql_count  = sum(1 for r in records if str(r.get('Pre Installed S/W', 'NA')).strip()
-                      not in ('NA', 'nan', 'None', ''))
     prod_count = sum(1 for r in records if str(r.get('Production Servers', '')).strip().lower() == 'yes')
+
+    top_grp  = suggested_top_group or 'Rehost'
+    ec2_grp  = ec2_group_name or f'{total_vms} EC2 Servers'
+
+    # ── Count distinct mapped services from input ──────────────────────────────
+    # Rows where Mapped DB service is NOT 'EC2' go to SMC as non-EC2 services
+    db_mapped  = {}   # mapped_service_name → count
+    rds_sql    = 0    # SQL Server RDS rows
+    workspace_count = 0
+    total_storage_gb = 0
+
+    for r in records:
+        mapped = str(r.get('Mapped DB service', '') or '').strip()
+        db_engine = str(r.get('DB Engine', '') or '').strip()
+        db_type   = str(r.get('DB Type', '') or '').strip()
+        sw        = str(r.get('Pre Installed S/W', 'NA') or 'NA').strip()
+        vm_type   = str(r.get('Type', '') or '').strip().lower()
+        storage   = r.get('Storage in GB', 0)
+        try:
+            total_storage_gb += float(storage or 0)
+        except (ValueError, TypeError):
+            pass
+
+        # Workspace detection
+        if 'workspace' in vm_type or 'desktop' in vm_type:
+            workspace_count += 1
+
+        # Non-EC2 mapped DB services → group and count
+        if mapped and mapped.upper() not in ('EC2', 'NA', 'NAN', 'NONE', ''):
+            db_mapped[mapped] = db_mapped.get(mapped, 0) + 1
+
+        # SQL Server pre-installed → RDS for SQL Server
+        if sw not in ('NA', 'nan', 'None', '') and 'sql' in sw.lower():
+            rds_sql += 1
 
     services = []
 
-    # Always created
-    services.append({'Service Group': 'Compute',      'Service': 'Amazon EC2', 'Quantity': total_vms, 'placeholder': False})
-    services.append({'Service Group': 'Monitoring',    'Service': 'CloudWatch', 'Quantity': total_vms, 'placeholder': False})
-    services.append({'Service Group': 'Backup & DR',   'Service': 'AWS Backup', 'Quantity': total_vms, 'placeholder': False})
+    # EC2 compute — bulk import only (marked with ec2_only flag)
+    services.append({
+        'Service Group': 'Compute', 'Service': 'Amazon EC2',
+        'Quantity': total_vms, 'placeholder': False,
+        'Group': ec2_grp, 'EC2 Group': top_grp, 'Storage GB': 0,
+        'ec2_only': True,
+    })
 
-    # Conditional
-    if sql_count > 0:
-        services.append({'Service Group': 'Database', 'Service': 'Amazon RDS', 'Quantity': sql_count, 'placeholder': False})
+    # CloudWatch — one per VM
+    services.append({
+        'Service Group': 'Monitoring', 'Service': 'Amazon CloudWatch',
+        'Quantity': total_vms, 'placeholder': False,
+        'Group': 'Monitoring', 'EC2 Group': top_grp, 'Storage GB': 0,
+        'ec2_only': False,
+    })
 
+    # AWS Backup — one per VM
+    services.append({
+        'Service Group': 'Backup & DR', 'Service': 'AWS Backup',
+        'Quantity': total_vms, 'placeholder': False,
+        'Group': 'Backup & DR', 'EC2 Group': top_grp, 'Storage GB': 0,
+        'ec2_only': False,
+    })
+
+    # Mapped non-EC2 DB services from input (e.g. "RDS for SQL Server", "Aurora")
+    for mapped_svc, count in db_mapped.items():
+        services.append({
+            'Service Group': 'DB Servers', 'Service': mapped_svc,
+            'Quantity': count, 'placeholder': False,
+            'Group': 'DB Servers', 'EC2 Group': top_grp, 'Storage GB': 0,
+            'ec2_only': False,
+        })
+
+    # Pre-installed SQL Server → RDS for SQL Server (if not already in mapped)
+    if rds_sql > 0 and 'RDS for SQL Server' not in db_mapped and 'Amazon RDS' not in db_mapped:
+        services.append({
+            'Service Group': 'DB Servers', 'Service': 'Amazon RDS for SQL Server',
+            'Quantity': rds_sql, 'placeholder': False,
+            'Group': 'DB Servers', 'EC2 Group': top_grp, 'Storage GB': 0,
+            'ec2_only': False,
+        })
+
+    # EBS Storage — separate entry, gp3, no snapshot, total GB from input
+    ebs_gb = round(total_storage_gb) if total_storage_gb > 0 else 0
+    services.append({
+        'Service Group': 'Storage', 'Service': 'Amazon EBS (gp3)',
+        'Quantity': total_vms, 'placeholder': False,
+        'Group': 'Storage', 'EC2 Group': top_grp, 'Storage GB': ebs_gb,
+        'ec2_only': False,
+    })
+
+    # Workspace services
+    if workspace_count > 0:
+        services.append({
+            'Service Group': 'End User Computing', 'Service': 'Amazon WorkSpaces',
+            'Quantity': workspace_count, 'placeholder': False,
+            'Group': 'End User Computing', 'EC2 Group': top_grp, 'Storage GB': 0,
+            'ec2_only': False,
+        })
+
+    # ALB + WAF for large prod fleets
     if prod_count > 5:
-        services.append({'Service Group': 'Networking', 'Service': 'Application Load Balancer', 'Quantity': 1, 'placeholder': False})
-        services.append({'Service Group': 'Security',   'Service': 'AWS WAF',                     'Quantity': 1, 'placeholder': False})
-
-    # Future-ready placeholders — included in the model now (Quantity 0,
-    # flagged) so the uploader/discovery logic never has to change shape
-    # later when these become real, sized services.
-    services.append({'Service Group': 'Storage',    'Service': 'S3',             'Quantity': 0, 'placeholder': True})
-    services.append({'Service Group': 'Storage',    'Service': 'EBS',            'Quantity': 0, 'placeholder': True})
-    services.append({'Service Group': 'Networking', 'Service': 'Direct Connect', 'Quantity': 0, 'placeholder': True})
+        services.append({
+            'Service Group': 'Networking', 'Service': 'Application Load Balancer',
+            'Quantity': 1, 'placeholder': False,
+            'Group': 'Networking', 'EC2 Group': top_grp, 'Storage GB': 0,
+            'ec2_only': False,
+        })
+        services.append({
+            'Service Group': 'Security', 'Service': 'AWS WAF',
+            'Quantity': 1, 'placeholder': False,
+            'Group': 'Security', 'EC2 Group': top_grp, 'Storage GB': 0,
+            'ec2_only': False,
+        })
 
     return services
 
 
 def generate_smc_file(services, output_file):
     """
-    Write a discovered-services list to an .xlsx workbook with a single
-    'SMC Services' tab — columns: Service Group | Service | Quantity.
-    `services` is the plain-dict list from build_aws_smc_services() (or
-    azure_engine.build_smc_services()) — this function is platform-agnostic.
-    Returns the number of services written.
+    Write a discovered-services workbook with two sheets:
+      1. 'SMC Hierarchy'  — grouped view: Top Group → EC2 Group → Service Group → Service
+      2. 'SMC Services'   — flat list (non-EC2 services only, for SMC import)
+    Returns the number of non-EC2 services written.
     """
     wb = Workbook()
-    ws = wb.active
-    ws.title = 'SMC Services'
 
-    headers = ['Service Group', 'Service', 'Quantity']
-    ws.append(headers)
-    hdr_fill = PatternFill(start_color='1F3864', end_color='1F3864', fill_type='solid')
-    for cell in ws[1]:
-        cell.font = Font(bold=True, color='FFFFFF', size=11)
-        cell.fill = hdr_fill
-        cell.alignment = Alignment(horizontal='center', vertical='center')
+    hdr_fill   = PatternFill(start_color='1F3864', end_color='1F3864', fill_type='solid')
+    grp_fill   = PatternFill(start_color='2E4A7A', end_color='2E4A7A', fill_type='solid')
+    sub_fill   = PatternFill(start_color='4472C4', end_color='4472C4', fill_type='solid')
+    ec2_fill   = PatternFill(start_color='E2EFDA', end_color='E2EFDA', fill_type='solid')
+    smc_fill   = PatternFill(start_color='DDEEFF', end_color='DDEEFF', fill_type='solid')
+    ph_fill    = PatternFill(start_color='F2F2F2', end_color='F2F2F2', fill_type='solid')
 
-    placeholder_fill = PatternFill(start_color='F2F2F2', end_color='F2F2F2', fill_type='solid')
+    def _hdr_row(ws, values, fill):
+        ws.append(values)
+        for cell in ws[ws.max_row]:
+            cell.font = Font(bold=True, color='FFFFFF', size=11)
+            cell.fill = fill
+            cell.alignment = Alignment(horizontal='center', vertical='center')
+
+    def _autofit(ws):
+        for col in ws.columns:
+            length = max((len(str(c.value)) if c.value is not None else 0) for c in col)
+            ws.column_dimensions[col[0].column_letter].width = max(18, length + 4)
+
+    # ── Sheet 1: Hierarchy view ────────────────────────────────────────────────
+    wh = wb.active
+    wh.title = 'SMC Hierarchy'
+    _hdr_row(wh, ['Level', 'Group / Service', 'Quantity', 'Notes'], hdr_fill)
+
+    top_groups = {}
     for svc in services:
-        row = [svc.get('Service Group', ''), svc.get('Service', ''), svc.get('Quantity', 0)]
-        ws.append(row)
+        tg = svc.get('EC2 Group', 'Rehost')
+        eg = svc.get('Group', svc.get('Service Group', ''))
+        top_groups.setdefault(tg, {}).setdefault(eg, []).append(svc)
+
+    for top_name, eg_map in top_groups.items():
+        # Top group row
+        wh.append(['Top Group', top_name, '', ''])
+        for cell in wh[wh.max_row]:
+            cell.font = Font(bold=True, color='FFFFFF', size=12)
+            cell.fill = grp_fill
+
+        for eg_name, svcs in eg_map.items():
+            # Service group / sub-group row
+            wh.append(['  Service Group', f'  {eg_name}', '', ''])
+            for cell in wh[wh.max_row]:
+                cell.font = Font(bold=True, color='FFFFFF', size=11)
+                cell.fill = sub_fill
+
+            for svc in svcs:
+                note = 'EC2 — Bulk Import only' if svc.get('ec2_only') else 'SMC'
+                if svc.get('Storage GB', 0):
+                    note += f" | {svc['Storage GB']:,} GB gp3"
+                row_fill = ec2_fill if svc.get('ec2_only') else smc_fill
+                if svc.get('placeholder'):
+                    row_fill = ph_fill
+                wh.append(['    Service', f'    {svc["Service"]}', svc.get('Quantity', 0), note])
+                for cell in wh[wh.max_row]:
+                    cell.fill = row_fill
+                    if svc.get('ec2_only'):
+                        cell.font = Font(italic=True, color='2F7A2F')
+                    elif svc.get('placeholder'):
+                        cell.font = Font(italic=True, color='808080')
+
+    _autofit(wh)
+
+    # ── Sheet 2: Flat SMC import list (non-EC2 services only) ─────────────────
+    ws = wb.create_sheet('SMC Services')
+    _hdr_row(ws, ['Service Group', 'Service', 'Quantity', 'Storage GB (gp3)', 'Notes'], hdr_fill)
+
+    smc_svcs = [s for s in services if not s.get('ec2_only')]
+    for svc in smc_svcs:
+        storage_gb = svc.get('Storage GB', 0) or ''
+        note = ''
+        if svc.get('Storage GB', 0):
+            note = f"{svc['Storage GB']:,} GB gp3, no snapshot"
+        ws.append([
+            svc.get('Service Group', ''),
+            svc.get('Service', ''),
+            svc.get('Quantity', 0),
+            storage_gb,
+            note,
+        ])
         if svc.get('placeholder'):
             for cell in ws[ws.max_row]:
-                cell.fill = placeholder_fill
+                cell.fill = ph_fill
                 cell.font = Font(italic=True, color='808080')
 
-    for col in ws.columns:
-        length = max((len(str(c.value)) if c.value is not None else 0) for c in col)
-        ws.column_dimensions[col[0].column_letter].width = max(16, length + 4)
+    _autofit(ws)
 
     wb.save(str(output_file))
-    return len(services)
+    return len(smc_svcs)
 
 
 def generate_html_report(client_name, run_id, summary, filename, timestamp, purchase_key):
@@ -2433,7 +2577,9 @@ def handle_start_run(data):
                'Discovering required AWS services...', '#9b95ff')
             smc_fn       = f'AWS_SMC_{safe_client}_{ts}.xlsx'
             smc_path     = OUTPUT_DIR / smc_fn
-            smc_services = build_aws_smc_services(records)
+            smc_services = build_aws_smc_services(records,
+                               suggested_top_group=suggested_top_group,
+                               ec2_group_name=ec2_group_name)
             generate_smc_file(smc_services, smc_path)
 
             # ── Step 7: Stats ─────────────────────────────────────────────────
