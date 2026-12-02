@@ -1517,38 +1517,64 @@ def _build_foundational_services(region, region_name):
 def _build_calculator_payload(estimate_name, scenario_key, region, instances,
                               include_fs=True, top_group_name=None, ec2_group_name=None):
     """
-    Build the full AWS Calculator saveAs payload matching the bulk-sheet hierarchy exactly:
+    Build the full AWS Calculator saveAs payload mirroring the bulk-sheet structure exactly.
 
+    Hierarchy (matches what the bulk import creates in the Calculator UI):
       My Estimates
-      └── <top_group_name>          e.g. "ACME Rehost ARR 3 Year"
-          └── <ec2_group_name>      e.g. "145 EC2 Servers"
-              └── [every VM as a flat service, NOT nested sub-groups]
+      └── <top_group_name>              e.g. "ACME Rehost ARR 3 Year"       (= suggested_top_group)
+          └── <ec2_group_name>          e.g. "145 EC2 Servers"              (= ec2_group_name)
+              ├── <group A>             e.g. "IBEXDC1V-NVR21 - Non-Prod"   (= bulk col B / input Group)
+              │    └── VM service
+              ├── <group B>
+              │    └── VM service
+              └── ...
 
-    This mirrors what the bulk import creates so the calculator totals agree.
+    Each unique app_name (= Group column in the input file = col B in the bulk sheet)
+    becomes a sub-group under ec2_group_name, containing that VM's EC2 service.
+    This is exactly what the bulk import produces, so costs and structure align.
     """
     region_name = _calc_region_name(region)
 
     vm_count = len(instances)
-    _top  = top_group_name  or f'Rehost ARR {scenario_key.replace("_"," ").title()}'
-    _ec2g = ec2_group_name  or f'{vm_count} EC2 Servers'
+    _top  = top_group_name or f'Rehost ARR {scenario_key.replace("_"," ").title()}'
+    _ec2g = ec2_group_name or f'{vm_count} EC2 Servers'
 
-    # All VMs become flat services inside the single EC2 group
-    services = {}
-    plan_monthly = 0.0
+    # Group VMs by app_name (= Group column from input = bulk sheet col B)
+    grouped = {}
     for inst in instances:
-        svc = _build_ec2_service(inst, scenario_key, region, region_name)
-        services[_calc_new_id('ec2Enhancement')] = svc
-        plan_monthly += float(svc['serviceCost']['monthly'] or 0)
-    plan_monthly = round(plan_monthly, 2)
+        grp = str(inst.get('app_name') or 'Rehost').strip() or 'Rehost'
+        grouped.setdefault(grp, []).append(inst)
+
+    # Build one sub-group per unique Group value, each containing its VMs as services
+    sub_groups = {}
+    ec2_monthly = 0.0
+    for grp_name, items in grouped.items():
+        grp_services = {}
+        grp_monthly  = 0.0
+        for inst in items:
+            svc = _build_ec2_service(inst, scenario_key, region, region_name)
+            grp_services[_calc_new_id('ec2Enhancement')] = svc
+            grp_monthly += float(svc['serviceCost']['monthly'] or 0)
+        grp_monthly = round(grp_monthly, 2)
+        ec2_monthly += grp_monthly
+        sub_groups[_calc_new_id('SubGroup')] = {
+            'name': grp_name,
+            'services': grp_services,
+            'groups': {},
+            'groupSubtotal': {'monthly': grp_monthly, 'upfront': 0},
+            'totalCost':     {'monthly': grp_monthly, 'upfront': 0},
+        }
+    ec2_monthly = round(ec2_monthly, 2)
 
     ec2_group = {
         'name': _ec2g,
-        'services': services,
-        'groups': {},
-        'groupSubtotal': {'monthly': plan_monthly, 'upfront': 0},
-        'totalCost':     {'monthly': plan_monthly, 'upfront': 0},
+        'services': {},
+        'groups': sub_groups,
+        'groupSubtotal': {'monthly': ec2_monthly, 'upfront': 0},
+        'totalCost':     {'monthly': ec2_monthly, 'upfront': 0},
     }
 
+    plan_monthly = ec2_monthly
     top_group = {
         'name': _top,
         'services': {},
@@ -2451,8 +2477,20 @@ def handle_start_run(data):
                 # Also store the actual purchased price so the calculator can
                 # use it verbatim for the scenario that matches this run's purchase_key
                 selected_ph = ph_list[i] if i < len(ph_list) else None
+                # app_name must exactly match bulk sheet col B (sanitized Group)
+                # so the Calculator hierarchy mirrors the bulk import structure
+                _grp_raw = (row.get('Group') or row.get('Resource Pool') or
+                            row.get('Cluster') or '')
+                _app_name = sanitize_group_name(str(_grp_raw)) or 'Rehost'
+
+                # VM name matches bulk sheet col C
+                _vm_name = str(
+                    row.get('VM Name') or row.get('VM') or row.get('Name') or
+                    row.get('DNS Name') or row.get('Description') or f'VM-{i+1}'
+                ).strip()
+
                 _vm_snapshot.append({
-                    'hostname':            str(row.get('VM Name', '') or row.get('Hostname', '') or f'VM-{i+1}'),
+                    'hostname':            _vm_name,
                     'instance_type':       str(inst_type),
                     'os':                  os_str,
                     'tenancy':             ten_str,
@@ -2462,7 +2500,7 @@ def handle_start_run(data):
                     'od_price_per_hr':     od_ph,
                     'selected_price_per_hr': float(selected_ph) if selected_ph else od_ph,
                     'purchase_key':        purchase_key,
-                    'app_name':            str(row.get('Group', '') or row.get('Application', '') or 'Rehost'),
+                    'app_name':            _app_name,
                 })
 
             _bulk_files_list = bulk_files if len(records) > 4000 else [bulk_fn]
