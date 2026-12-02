@@ -1514,48 +1514,50 @@ def _build_foundational_services(region, region_name):
     }
 
 
-def _build_calculator_payload(estimate_name, scenario_key, region, instances, include_fs=True):
-    """Build the full AWS Calculator saveAs payload for one scenario."""
+def _build_calculator_payload(estimate_name, scenario_key, region, instances,
+                              include_fs=True, top_group_name=None, ec2_group_name=None):
+    """
+    Build the full AWS Calculator saveAs payload matching the bulk-sheet hierarchy exactly:
+
+      My Estimates
+      └── <top_group_name>          e.g. "ACME Rehost ARR 3 Year"
+          └── <ec2_group_name>      e.g. "145 EC2 Servers"
+              └── [every VM as a flat service, NOT nested sub-groups]
+
+    This mirrors what the bulk import creates so the calculator totals agree.
+    """
     region_name = _calc_region_name(region)
-    grouped = {}
-    for inst in instances:
-        app_name = str(inst.get('app_name') or inst.get('Group') or 'Rehost').strip()
-        app_name = app_name.replace('&', ' ').replace('<', ' ').replace('>', ' ').strip() or 'Rehost'
-        grouped.setdefault(app_name, []).append(inst)
 
-    plan_name = {
-        'on_demand': 'Plan (On-Demand)',
-        'sp_1yr':    'Plan (1 Year No Upfront)',
-        'sp_3yr':    'Plan (3 Year No Upfront)',
-    }.get(scenario_key, 'Plan (On-Demand)')
+    vm_count = len(instances)
+    _top  = top_group_name  or f'Rehost ARR {scenario_key.replace("_"," ").title()}'
+    _ec2g = ec2_group_name  or f'{vm_count} EC2 Servers'
 
-    app_groups = {}
+    # All VMs become flat services inside the single EC2 group
+    services = {}
     plan_monthly = 0.0
-    for app_name, items in grouped.items():
-        services = {}
-        group_monthly = 0.0
-        for inst in items:
-            svc = _build_ec2_service(inst, scenario_key, region, region_name)
-            services[_calc_new_id('ec2Enhancement')] = svc
-            group_monthly += float(svc['serviceCost']['monthly'] or 0)
-        plan_monthly += group_monthly
-        app_groups[_calc_new_id('EC2Group')] = {
-            'name': app_name,
-            'services': services,
-            'groups': {},
-            'groupSubtotal': {'monthly': round(group_monthly, 2), 'upfront': 0},
-            'totalCost':     {'monthly': round(group_monthly, 2), 'upfront': 0},
-        }
+    for inst in instances:
+        svc = _build_ec2_service(inst, scenario_key, region, region_name)
+        services[_calc_new_id('ec2Enhancement')] = svc
+        plan_monthly += float(svc['serviceCost']['monthly'] or 0)
+    plan_monthly = round(plan_monthly, 2)
 
-    top_groups = {
-        _calc_new_id('PlanGroup'): {
-            'name': plan_name,
-            'services': {},
-            'groups': app_groups,
-            'groupSubtotal': {'monthly': round(plan_monthly, 2), 'upfront': 0},
-            'totalCost':     {'monthly': round(plan_monthly, 2), 'upfront': 0},
-        },
+    ec2_group = {
+        'name': _ec2g,
+        'services': services,
+        'groups': {},
+        'groupSubtotal': {'monthly': plan_monthly, 'upfront': 0},
+        'totalCost':     {'monthly': plan_monthly, 'upfront': 0},
     }
+
+    top_group = {
+        'name': _top,
+        'services': {},
+        'groups': {_calc_new_id('EC2Group'): ec2_group},
+        'groupSubtotal': {'monthly': plan_monthly, 'upfront': 0},
+        'totalCost':     {'monthly': plan_monthly, 'upfront': 0},
+    }
+
+    top_groups = {_calc_new_id('TopGroup'): top_group}
 
     if include_fs:
         top_groups[_calc_new_id('FoundationalService')] = {
@@ -1653,8 +1655,11 @@ def generate_calculator_estimate(client_id, run_id):
     if not vm_snapshot:
         return jsonify({'error': 'No VM snapshot found for this run. Please re-run the optimizer to enable calculator generation.'}), 400
 
-    # Build scenario labels from the run's actual purchase_key so the RI
-    # variant shown in the calculator matches the upfront option the user chose.
+    # Group structure from run — mirrors what the bulk sheet creates
+    suggested_top_group = run.get('suggested_top_group') or run.get('summary', {}).get('suggested_top_group') or f'{client_name} Rehost ARR'
+    ec2_group_name      = run.get('ec2_group_name')      or run.get('summary', {}).get('ec2_group_name')      or f'{len(vm_snapshot)} EC2 Servers'
+
+    # Build scenario labels from the run's actual purchase_key
     run_pk = run.get('purchase_key', '3yr_no_upfront')
     _upfront_labels = {
         'no_upfront': 'No Upfront', 'partial_upfront': 'Partial Upfront', 'all_upfront': 'All Upfront',
@@ -1671,7 +1676,8 @@ def generate_calculator_estimate(client_id, run_id):
     for scenario_key, label in scenarios:
         try:
             payload  = _build_calculator_payload(
-                f"{estimate_name} - {label}", scenario_key, region, vm_snapshot, include_fs
+                f"{estimate_name} - {label}", scenario_key, region, vm_snapshot, include_fs,
+                top_group_name=suggested_top_group, ec2_group_name=ec2_group_name,
             )
             saved_key = _call_saveas(payload)
             results[scenario_key] = {
