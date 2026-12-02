@@ -1225,7 +1225,8 @@ EC2_TCO_RI_FACTOR = {
 EC2_TCO_EBS_GB_MONTH_RATE = {
     'gp3': 0.08, 'gp2': 0.10, 'io1': 0.125, 'io2': 0.125, 'st1': 0.045, 'sc1': 0.015,
 }
-EC2_TCO_FS_MONTHLY = 190.74
+# Sum of all foundational services below — matches the pasted estimate export total
+EC2_TCO_FS_MONTHLY = round(109.70 + 23.03 + 44.56 + 0 + 143.36 + 73.96 + 383.85 + 25.50 + 10.50 + 201.80, 2)  # = 1016.26
 
 
 def _calc_new_id(prefix):
@@ -1361,52 +1362,101 @@ def _build_ec2_service(inst, scenario_key, region, region_name):
 
 
 def _build_foundational_services(region, region_name):
-    """Exact foundational services payload matching Concierto ec2BuildFoundationalServices."""
+    """
+    Foundational services payload — values match the reference estimate export exactly.
+    Services (all scoped to the client's selected region):
+      CloudTrail $109.70 · Config $23.03 · KMS $44.56 · S3 $0 ·
+      Data Transfer $143.36 · Transit Gateway $73.96 · Security Hub $383.85 ·
+      Route 53 $25.50 · CloudFront $10.50 · WAF $201.80
+    Total: $1,016.26/mo
+    """
     return {
+        # ── AWS CloudTrail ───────────────────────────────────────────────────
+        _calc_new_id('awsCloudTrail'): {
+            'serviceCode': 'awsCloudTrail', 'region': region, 'estimateFor': 'template',
+            'version': '0.0.42', 'description': 'Cloud Trail', 'serviceName': 'AWS CloudTrail',
+            'regionName': region_name, 'serviceCost': {'monthly': 109.70, 'upfront': 0},
+            'configSummary': (
+                'Management events units (millions), Management event trails (2), '
+                'Read management trails (2), Data events units (millions), S3 trails (2), '
+                'Lambda trails (2), Insight events units (millions), '
+                'Number of trails and/or event data stores where Insights events are enabled (2), '
+                'Number of management events (2 per month), '
+                'Read management events (2 per month), '
+                'S3 operations (2.7 per month), Lambda data events (2.7 per month), '
+                'Total number of management API calls (both read and write) to be analyzed for unusual activity (2.7 per month), '
+                'Network activity events units (millions)'
+            ),
+            'calculationComponents': {
+                'OpsMult':              _ev('1000000'),
+                'numberOfWriteTrails':  _ev('2'),
+                'numberOfReadTrails':   _ev('2'),
+                'dataOpsMult':          _ev('1000000'),
+                'numberOfS3Trails':     _ev('2'),
+                'numberOfLambdaTrails': _ev('2'),
+                'eventMult':            _ev('1000000'),
+                'numberOfInsightTrails': _ev('2'),
+                'numberOfWriteEvents':  _evu('2', 'perMonth'),
+                'numberOfReadEvents':   _evu('2', 'perMonth'),
+                'numberOfWMEvents':     _evu('2.7', 'perMonth'),
+            },
+        },
+        # ── AWS Config ───────────────────────────────────────────────────────
         _calc_new_id('awsConfig'): {
             'serviceCode': 'awsConfig', 'region': region, 'estimateFor': 'awsConfig',
-            'version': '0.0.35', 'description': None, 'serviceName': 'AWS Config',
-            'regionName': region_name, 'serviceCost': {'monthly': 7.73},
-            'configSummary': 'Config items (2000), Rule evaluations (1700)',
+            'version': '0.0.35', 'description': 'Multiple Environments - Dev, Stage and Prod',
+            'serviceName': 'AWS Config', 'regionName': region_name,
+            'serviceCost': {'monthly': 23.03, 'upfront': 0},
+            'configSummary': (
+                'Number of Continuous Configuration items recorded (2000), '
+                'Number of Config rule evaluations (17000), '
+                'Number of Conformance pack evaluations (31)'
+            ),
             'calculationComponents': {
-                'numberOfConfigrationItemsRecorded': _ev('2000'),
-                'numberOfAWSConfigRuleEvaluations':  _ev('1700'),
-                'numberOfConformancePackEvaluations': _ev('31'),
+                'numberOfConfigrationItemsRecorded':    _ev('2000'),
+                'numberOfAWSConfigRuleEvaluations':     _ev('17000'),
+                'numberOfConformancePackEvaluations':   _ev('31'),
             },
         },
+        # ── AWS KMS ──────────────────────────────────────────────────────────
         _calc_new_id('awsKeyManagementService'): {
             'serviceCode': 'awsKeyManagementService', 'region': region, 'estimateFor': 'kms',
-            'version': '0.0.20', 'description': None, 'serviceName': 'AWS Key Management Service',
-            'regionName': region_name, 'serviceCost': {'monthly': 10.08},
-            'configSummary': 'CMKs (10), Symmetric requests (25218)',
+            'version': '0.0.20', 'description': 'Multiple Environments - Dev, Stage and Prod',
+            'serviceName': 'AWS Key Management Service', 'regionName': region_name,
+            'serviceCost': {'monthly': 44.56, 'upfront': 0},
+            'configSummary': 'Number of customer managed Customer Master Keys (CMK) (43), Number of symmetric requests (521288)',
             'calculationComponents': {
-                'numberOfCmk': _ev('10'),
-                'numberOfSymmetricRequests': _ev('25218'),
+                'numberOfCmk':                _ev('43'),
+                'numberOfSymmetricRequests':  _ev('521288'),
             },
         },
+        # ── S3 (empty — $0) ─────────────────────────────────────────────────
         _calc_new_id('amazonSimpleStorageServiceGroup'): {
             'serviceCode': 'amazonSimpleStorageServiceGroup', 'region': region,
-            'description': None, 'serviceName': 'Amazon Simple Storage Service (S3)',
-            'regionName': region_name, 'serviceCost': {'monthly': 1.20, 'upfront': 0},
-            'configSummary': 'S3 Standard 10GB',
+            'description': 'Dev, QA, Staging, Production',
+            'serviceName': 'Amazon Simple Storage Service (S3)',
+            'regionName': region_name, 'serviceCost': {'monthly': 0, 'upfront': 0},
+            'configSummary': 'S3 Standard',
             'subServices': [
                 {
                     'serviceCode': 'amazonS3Standard', 'region': region,
-                    'estimateFor': 's3Standard', 'version': '0.0.71', 'description': None,
-                    'serviceCost': {'monthly': 1.20, 'upfront': 0},
+                    'estimateFor': 's3Standard', 'version': '0.0.71',
+                    'description': 'Dev, QA, Staging, Production',
+                    'serviceCost': {'monthly': 0, 'upfront': 0},
                     'calculationComponents': {
-                        'moveToStorageClassMethod': _ev('No movement required'),
-                        's3StandardStorageSize':    _evu('10', 'gb|month'),
-                        's3StandardPutRequests':    _ev('200000'),
-                        's3StandardGetRequests':    _ev('200000'),
-                        's3StandardDataReturnedSize': _evu('1', 'gb|month'),
-                        's3StandardDataScannedSize':  _evu('1', 'gb|month'),
+                        'moveToStorageClassMethod':    _ev('No movement required'),
+                        's3StandardStorageSize':       _evu('0', 'gb|month'),
+                        's3StandardPutRequests':       _ev('0'),
+                        's3StandardGetRequests':       _ev('0'),
+                        's3StandardDataReturnedSize':  _evu('0', 'gb|month'),
+                        's3StandardDataScannedSize':   _evu('0', 'gb|month'),
                     },
                 },
                 {
                     'serviceCode': 'awsS3DataTransfer', 'region': region,
-                    'estimateFor': 'awsS3DataTransfer', 'version': '0.0.27', 'description': None,
-                    'serviceCost': {'monthly': 0},
+                    'estimateFor': 'awsS3DataTransfer', 'version': '0.0.27',
+                    'description': 'Dev, QA, Staging, Production',
+                    'serviceCost': {'monthly': 0, 'upfront': 0},
                     'calculationComponents': {
                         'dataTransfer': {'value': [
                             {'entryType': 'INBOUND',  'value': '', 'unit': 'tb_month', 'fromRegion': ''},
@@ -1416,100 +1466,109 @@ def _build_foundational_services(region, region_name):
                 },
             ],
         },
+        # ── Data Transfer ────────────────────────────────────────────────────
+        _calc_new_id('awsDataTransfer'): {
+            'serviceCode': 'awsDataTransfer', 'region': region, 'estimateFor': 'dataTransfer',
+            'version': '0.0.10', 'description': 'Dev, QA, Staging, Production',
+            'serviceName': 'Data Transfer', 'regionName': region_name,
+            'serviceCost': {'monthly': 143.36, 'upfront': 0},
+            'configSummary': (
+                'DT Inbound: Internet (7 TB per month), '
+                'DT Inbound: All other regions (7 TB per month), '
+                'DT Outbound: Amazon CloudFront (7 TB per month)'
+            ),
+            'calculationComponents': {
+                'dataTransfer': {'value': [
+                    {'entryType': 'INBOUND',      'value': '7', 'unit': 'tb_month', 'fromRegion': 'INTERNET'},
+                    {'entryType': 'INBOUND',      'value': '7', 'unit': 'tb_month', 'fromRegion': 'ALL_OTHER'},
+                    {'entryType': 'OUTBOUND',     'value': '7', 'unit': 'tb_month', 'toRegion': 'CLOUDFRONT'},
+                ]},
+            },
+        },
+        # ── Transit Gateway ──────────────────────────────────────────────────
+        _calc_new_id('awsTransitGateway'): {
+            'serviceCode': 'awsTransitGateway', 'region': region, 'estimateFor': 'transitGateway',
+            'version': '0.0.11', 'description': 'Dev, QA, Staging, Production',
+            'serviceName': 'Transit Gateway', 'regionName': region_name,
+            'serviceCost': {'monthly': 73.96, 'upfront': 0},
+            'configSummary': 'Number of Transit Gateway attachments (2), Number of Multicast Receivers (14)',
+            'calculationComponents': {
+                'numberOfTransitGatewayAttachments': _ev('2'),
+                'numberOfMulticastReceivers':        _ev('14'),
+            },
+        },
+        # ── AWS Security Hub ─────────────────────────────────────────────────
         _calc_new_id('awsSecurityHub'): {
             'serviceCode': 'awsSecurityHub', 'region': region,
-            'estimateFor': 'template_securityhub', 'version': '0.0.51', 'description': None,
+            'estimateFor': 'template_securityhub', 'version': '0.0.51',
+            'description': 'Dev, QA, Staging, Production',
             'serviceName': 'AWS Security Hub', 'regionName': region_name,
-            'serviceCost': {'monthly': 10.40}, 'configSummary': 'Accounts (2), Security Checks (5000)',
+            'serviceCost': {'monthly': 383.85, 'upfront': 0},
+            'configSummary': (
+                'Number of Accounts (9), Number of Security Checks per Account (30000), '
+                'Number of Finding Ingested per Account (1000), '
+                'Number of Automation Rules (1000), '
+                'Number of criteria in each automation rule (5)'
+            ),
             'calculationComponents': {
-                'noOfAccounts': _ev('2'), 'noOfSecurityChecks': _ev('5000'),
-                'noOfIngestion': _ev('100'), 'noOfautomationrules': _ev('100'), 'noOfcriteria': _ev('5'),
+                'noOfAccounts':          _ev('9'),
+                'noOfSecurityChecks':    _ev('30000'),
+                'noOfIngestion':         _ev('1000'),
+                'noOfautomationrules':   _ev('1000'),
+                'noOfcriteria':          _ev('5'),
             },
         },
+        # ── Amazon Route 53 ──────────────────────────────────────────────────
         _calc_new_id('amazonRoute53'): {
             'serviceCode': 'amazonRoute53', 'region': region, 'estimateFor': 'Route53',
-            'version': '0.0.88', 'description': None, 'serviceName': 'Amazon Route 53',
-            'regionName': region_name, 'serviceCost': {'monthly': 50.5},
-            'configSummary': 'Hosted Zones (1)',
+            'version': '0.0.88', 'description': 'Amazon Route 53',
+            'serviceName': 'Amazon Route 53', 'regionName': region_name,
+            'serviceCost': {'monthly': 25.50, 'upfront': 0},
+            'configSummary': 'Hosted Zones (1), Basic Checks Within AWS (100)',
             'calculationComponents': {
-                'numberOfHostedZones': _ev('1'),
-                'numberOfPolicyRecordsForTrafficFlow': _ev('1'),
-                'numberOfBasicChecksWithinAWS': _ev('10'),
+                'numberOfHostedZones':                   _ev('1'),
+                'numberOfPolicyRecordsForTrafficFlow':   _ev('1'),
+                'numberOfBasicChecksWithinAWS':          _ev('100'),
             },
         },
+        # ── Amazon CloudFront ─────────────────────────────────────────────────
+        _calc_new_id('amazonCloudFront'): {
+            'serviceCode': 'amazonCloudFront', 'region': region, 'estimateFor': 'CDN',
+            'version': '0.0.45', 'description': 'Amazon CloudFront',
+            'serviceName': 'Amazon CloudFront', 'regionName': region_name,
+            'serviceCost': {'monthly': 10.50, 'upfront': 0},
+            'configSummary': (
+                'Data transfer out to internet (100 GB per month), '
+                'Data transfer out to origin (100 GB per month), '
+                'Number of requests (HTTPS) (1 per month)'
+            ),
+            'calculationComponents': {
+                'dataTransferedToInternet_US': _evu('100', 'gb|month'),
+                'dataTransferedToOrigin_US':   _evu('100', 'gb|month'),
+                'numberOfHttpsRequests_US':    _evu('1', 'perMonth'),
+            },
+        },
+        # ── AWS WAF ───────────────────────────────────────────────────────────
         _calc_new_id('awsWebApplicationFirewall'): {
             'serviceCode': 'awsWebApplicationFirewall', 'region': region, 'estimateFor': 'awsWaf',
-            'version': '0.0.34', 'description': None, 'serviceName': 'AWS Web Application Firewall (WAF)',
-            'regionName': region_name, 'serviceCost': {'monthly': 31.2},
+            'version': '0.0.34', 'description': 'AWS Web Application Firewall (WAF)',
+            'serviceName': 'AWS Web Application Firewall (WAF)', 'regionName': region_name,
+            'serviceCost': {'monthly': 201.80, 'upfront': 0},
+            'configSummary': (
+                'Number of Web Access Control Lists (Web ACLs) utilized (5 per month), '
+                'Number of Rules added per Web ACL (5 per month), '
+                'Number of Rule Groups per Web ACL (5 per month), '
+                'Number of Rules inside each Rule Group (3 per month), '
+                'Number of Managed Rule Groups per Web ACL (10 per month)'
+            ),
             'calculationComponents': {
-                'numberOfWebAcls':              _evu('2', 'perMonth'),
-                'numberOfRulesPerWebAcl':       _evu('2', 'perMonth'),
-                'numberOfRuleGroupsPerWebAcl':  _evu('2', 'perMonth'),
-                'numberOfRulesPerRuleGroup':    _evu('2', 'perMonth'),
-                'numberOfManangedRules':        _evu('2', 'perMonth'),
-                'numberOfWebRequests':          _evu('2', 'perMonth'),
+                'numberOfWebAcls':             _evu('5', 'perMonth'),
+                'numberOfRulesPerWebAcl':      _evu('5', 'perMonth'),
+                'numberOfRuleGroupsPerWebAcl': _evu('5', 'perMonth'),
+                'numberOfRulesPerRuleGroup':   _evu('3', 'perMonth'),
+                'numberOfManangedRules':       _evu('10', 'perMonth'),
+                'numberOfWebRequests':         _evu('2', 'perMonth'),
             },
-        },
-        _calc_new_id('elasticLoadBalancing'): {
-            'serviceCode': 'elasticLoadBalancing', 'region': region, 'description': None,
-            'serviceName': 'Elastic Load Balancing', 'regionName': region_name,
-            'serviceCost': {'monthly': 39.93}, 'configSummary': 'ALBs (1)',
-            'subServices': [{
-                'serviceCode': 'applicationLoadBalancer', 'region': region,
-                'estimateFor': 'template_0', 'version': '0.0.28', 'description': None,
-                'serviceCost': {'monthly': 39.93},
-                'calculationComponents': {
-                    'numberOfApplicationLoadBalancers': _ev('1'),
-                    'sizeOfBytesProcessedForLambdaFunctionTargets': _evu('1', 'gb|hour'),
-                    'sizeOfDataProcessedForEC2InstanceAndIPAddressTargets': _evu('1', 'gb|hour'),
-                    'averageNumberOfNewConnectionsPerALB': _evu('100', 'perSecond'),
-                    'averageConnectionDuration': _evu('100', 'sec'),
-                    'averageNumberOfRequestsPerALBPerSecond': _ev('1000'),
-                    'averageNumberOfRuleEvaluationsPerRequest': _ev('1'),
-                },
-            }],
-        },
-        _calc_new_id('awsCloudTrail'): {
-            'serviceCode': 'awsCloudTrail', 'region': region, 'estimateFor': 'template',
-            'version': '0.0.42', 'description': None, 'serviceName': 'AWS CloudTrail',
-            'regionName': region_name, 'serviceCost': {'monthly': 0}, 'configSummary': 'Write trails (1)',
-            'calculationComponents': {
-                'OpsMult': _ev('1000000'), 'numberOfWriteTrails': _ev('1'), 'numberOfReadTrails': _ev('1'),
-                'dataOpsMult': _ev('1000000'), 'numberOfS3Trails': _ev('1'), 'numberOfLambdaTrails': _ev('1'),
-                'eventMult': _ev('1000000'), 'numberOfInsightTrails': _ev('1'),
-                'numberOfWriteEvents': _evu('5', 'perMonth'), 'numberOfReadEvents': _evu('3', 'perMonth'),
-                'numberOfWMEvents': _evu('1', 'perMonth'),
-            },
-        },
-        _calc_new_id('amazonVirtualPrivateCloud'): {
-            'serviceCode': 'amazonVirtualPrivateCloud', 'region': region, 'description': None,
-            'serviceName': 'Amazon Virtual Private Cloud (VPC)', 'regionName': region_name,
-            'serviceCost': {'monthly': 39.70}, 'configSummary': 'VPN (1), NAT (1)',
-            'subServices': [
-                {
-                    'serviceCode': 'vpnConnectionVpc', 'region': region,
-                    'estimateFor': 'VPNConnection', 'version': '0.0.19', 'description': None,
-                    'serviceCost': {'monthly': 3.04},
-                    'calculationComponents': {
-                        'averageDurationForEachConnection': _evu('2', 'perDay'),
-                        'vpnConnection_numberOfWorkDays': _ev('22'),
-                        'vpnConnection_clientAvgDuration': _evu('10', 'perDay'),
-                        'numberOfSiteToSiteVPNConnections': _ev('1'),
-                    },
-                },
-                {
-                    'serviceCode': 'networkAddressTranslationNatGatewayVpc', 'region': region,
-                    'estimateFor': 'networkAddressTranslationGateway', 'version': '0.0.18',
-                    'description': None, 'serviceCost': {'monthly': 36.66},
-                    'calculationComponents': {
-                        'numberOfGateways': _ev('1'),
-                        'dataProcessedPerNATGateway': _evu('1', 'gb|month'),
-                        'regionalNatGatewayCount': _ev('5'),
-                        'regionalNatGatewayAzCount': _ev('3'),
-                        'regionalNatGatewayDataProcessed': _evu('0', 'gb|month'),
-                    },
-                },
-            ],
         },
     }
 
