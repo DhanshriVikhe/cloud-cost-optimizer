@@ -730,6 +730,19 @@ def lease_term_label(purchase_key):
     return {'3yr': '3 Year', '1yr': '1 Year'}.get(lt, lt)
 
 
+def purchase_option_label(purchase_key):
+    """Return human-readable upfront option: 'No Upfront', 'Partial Upfront', 'All Upfront', 'On-Demand'."""
+    if purchase_key == 'on_demand':
+        return 'On-Demand'
+    if 'no_upfront' in purchase_key:
+        return 'No Upfront'
+    if 'partial_upfront' in purchase_key:
+        return 'Partial Upfront'
+    if 'all_upfront' in purchase_key:
+        return 'All Upfront'
+    return 'No Upfront'
+
+
 def generate_bulk_import(records, aws_insts, aws_region, purchase_key, out_path, client_name=None):
     """Generate AWS Pricing Calculator Bulk Import — exact match to official template format."""
     from openpyxl import load_workbook, Workbook
@@ -760,7 +773,10 @@ def generate_bulk_import(records, aws_insts, aws_region, purchase_key, out_path,
     ec2_count          = sum(1 for inst in aws_insts if inst)
     ec2_group_name     = sanitize_group_name(f"{ec2_count} EC2 Servers")
     lease_label        = lease_term_label(purchase_key)
-    suggested_top_group = sanitize_group_name(f"{client_name} Rehost ARR {lease_label}") if client_name else None
+    po_label           = purchase_option_label(purchase_key)
+    # e.g. "Test 2 Rehost ARR 3 Year No Upfront"
+    _top_suffix = f"{lease_label} {po_label}" if po_label != 'On-Demand' else "On-Demand"
+    suggested_top_group = sanitize_group_name(f"{client_name} Rehost ARR {_top_suffix}") if client_name else None
 
     # Clear existing data rows (keep rows 1-3: merged title row + header row)
     for row in ws.iter_rows(min_row=4, max_row=max(ws.max_row, 4)):
@@ -819,10 +835,25 @@ def generate_bulk_import(records, aws_insts, aws_region, purchase_key, out_path,
         ws.cell(data_row, 10).value = "Always On"
         # Col K: Purchasing Option (exact value from VH Calc Input col A)
         ws.cell(data_row, 11).value = purchase_label
-        # Col L: Storage Type
-        ws.cell(data_row, 12).value = "General Purpose SSD (gp3)"
-        # Col M: Storage amount (GB) — blank, customer fills per VM
-        ws.cell(data_row, 13).value = None
+        # Col L: Storage Type — map from input's storage class
+        _raw_st_bulk = str(rec.get('Storage Type') or rec.get('Storage Class') or rec.get('Disk Type') or 'gp3')
+        _ebs_type_bulk = _map_storage_type(_raw_st_bulk)
+        _ebs_label_map = {
+            'gp3': 'General Purpose SSD (gp3)',
+            'gp2': 'General Purpose SSD (gp2)',
+            'io1': 'Provisioned IOPS SSD (io1)',
+            'io2': 'Provisioned IOPS SSD (io2)',
+            'st1': 'Throughput Optimized HDD (st1)',
+            'sc1': 'Cold HDD (sc1)',
+        }
+        ws.cell(data_row, 12).value = _ebs_label_map.get(_ebs_type_bulk, 'General Purpose SSD (gp3)')
+        # Col M: Storage amount (GB) — from input file
+        _raw_storage_bulk = rec.get('Storage in GB') or rec.get('Storage (GB)') or rec.get('Disk (GB)') or None
+        try:
+            _storage_gb_bulk = int(float(_raw_storage_bulk)) if _raw_storage_bulk else None
+        except (ValueError, TypeError):
+            _storage_gb_bulk = None
+        ws.cell(data_row, 13).value = _storage_gb_bulk
         # Col N: Provisioning IOPS — MUST be integer, not string
         ws.cell(data_row, 14).value = 3000
         # Col O: EBS Throughput (Mbps) — MUST be integer, not string
@@ -854,125 +885,231 @@ def generate_bulk_import(records, aws_insts, aws_region, purchase_key, out_path,
 
 def build_aws_smc_services(records, suggested_top_group=None, ec2_group_name=None):
     """
-    Discover AWS services required for this migration from the raw input
-    records. Reads mapped service columns ('Type', 'DB Engine', 'DB Type',
-    'Mapped DB service', 'Pre Installed S/W', 'Storage in GB') to populate
-    all relevant non-EC2 services into the SMC.
+    Discover AWS services required for this migration.
 
-    Returns a list of dicts: {'Service Group', 'Service', 'Quantity',
-    'placeholder', 'Group', 'EC2 Group', 'Storage GB'}.
+    Uses the input file's mapped service columns as the single source of truth:
+      - 'Mapped DB service': non-EC2 values → DB / VDI service entries
+      - 'DB Type' / 'DB Engine': used to categorize DB services
+      - 'Pre Installed S/W': SQL Server pre-installed → RDS for SQL Server fallback
+      - 'Storage in GB' + 'Storage Type'/'Storage Class': EBS sizing and type
+      - 'Type': 'Workspace'/'Desktop' rows → WorkSpaces / AppStream
+
+    EC2 compute goes in Bulk Import only (ec2_only=True).
+    All other services go in the SMC workbook.
+    EBS is always a separate service (not embedded in EC2).
     """
     total_vms  = len(records)
     prod_count = sum(1 for r in records if str(r.get('Production Servers', '')).strip().lower() == 'yes')
 
-    top_grp  = suggested_top_group or 'Rehost'
-    ec2_grp  = ec2_group_name or f'{total_vms} EC2 Servers'
+    top_grp = suggested_top_group or 'Rehost'
+    ec2_grp = ec2_group_name or f'{total_vms} EC2 Servers'
 
-    # ── Count distinct mapped services from input ──────────────────────────────
-    # Rows where Mapped DB service is NOT 'EC2' go to SMC as non-EC2 services
-    db_mapped  = {}   # mapped_service_name → count
-    rds_sql    = 0    # SQL Server RDS rows
-    workspace_count = 0
-    total_storage_gb = 0
+    # ── Scan all records ───────────────────────────────────────────────────────
+    # mapped_svc_key → {count, storage_gb, ebs_type}
+    db_services   = {}   # canonical service name → count
+    vdi_services  = {}   # canonical VDI service name → count
+    rds_sql_count = 0
+
+    total_storage_gb  = 0.0
+    # per-ebs-type storage accumulation
+    ebs_by_type = {}     # ebs_type → total_gb
+
+    # VDI service label map (what goes in SMC)
+    _VDI_LABEL = {
+        'workspaces':       'Amazon WorkSpaces',
+        'workspace':        'Amazon WorkSpaces',
+        'workspaces core':  'Amazon WorkSpaces Core',
+        'appstream':        'Amazon AppStream 2.0',
+        'appstream 2.0':    'Amazon AppStream 2.0',
+        'vdi':              'Amazon WorkSpaces',
+        'desktop':          'Amazon WorkSpaces',
+    }
+    # DB service canonical name mapping (from Mapped DB service column)
+    _DB_LABEL = {
+        'rds for sql server':     'Amazon RDS for SQL Server',
+        'rds sql server':         'Amazon RDS for SQL Server',
+        'rds for oracle':         'Amazon RDS for Oracle',
+        'rds oracle':             'Amazon RDS for Oracle',
+        'rds for mysql':          'Amazon RDS for MySQL',
+        'rds mysql':              'Amazon RDS for MySQL',
+        'rds for postgresql':     'Amazon RDS for PostgreSQL',
+        'rds postgresql':         'Amazon RDS for PostgreSQL',
+        'rds for mariadb':        'Amazon RDS for MariaDB',
+        'rds mariadb':            'Amazon RDS for MariaDB',
+        'aurora':                 'Amazon Aurora',
+        'aurora mysql':           'Amazon Aurora (MySQL compatible)',
+        'aurora postgresql':      'Amazon Aurora (PostgreSQL compatible)',
+        'documentdb':             'Amazon DocumentDB',
+        'elasticache':            'Amazon ElastiCache',
+        'keyspaces':              'Amazon Keyspaces',
+        'dynamodb':               'Amazon DynamoDB',
+        'redshift':               'Amazon Redshift',
+        'opensearch':             'Amazon OpenSearch Service',
+        'neptune':                'Amazon Neptune',
+        'timestream':             'Amazon Timestream',
+    }
 
     for r in records:
-        mapped = str(r.get('Mapped DB service', '') or '').strip()
-        db_engine = str(r.get('DB Engine', '') or '').strip()
-        db_type   = str(r.get('DB Type', '') or '').strip()
-        sw        = str(r.get('Pre Installed S/W', 'NA') or 'NA').strip()
-        vm_type   = str(r.get('Type', '') or '').strip().lower()
-        storage   = r.get('Storage in GB', 0)
+        mapped_raw = str(r.get('Mapped DB service', '') or '').strip()
+        mapped_key = mapped_raw.lower()
+        sw         = str(r.get('Pre Installed S/W', 'NA') or 'NA').strip()
+        vm_type    = str(r.get('Type', '') or '').strip().lower()
+
+        # Storage
+        raw_storage = r.get('Storage in GB') or r.get('Storage (GB)') or r.get('Disk (GB)') or 0
         try:
-            total_storage_gb += float(storage or 0)
+            storage_gb = float(raw_storage or 0)
         except (ValueError, TypeError):
-            pass
+            storage_gb = 0.0
+        total_storage_gb += storage_gb
 
-        # Workspace detection
-        if 'workspace' in vm_type or 'desktop' in vm_type:
-            workspace_count += 1
+        raw_st  = r.get('Storage Type') or r.get('Storage Class') or r.get('Disk Type') or 'gp3'
+        ebs_key = _map_storage_type(str(raw_st))
+        ebs_by_type[ebs_key] = ebs_by_type.get(ebs_key, 0.0) + storage_gb
 
-        # Non-EC2 mapped DB services → group and count
-        if mapped and mapped.upper() not in ('EC2', 'NA', 'NAN', 'NONE', ''):
-            db_mapped[mapped] = db_mapped.get(mapped, 0) + 1
+        # VDI detection from Mapped DB service column
+        if mapped_key in _VDI_LABEL:
+            label = _VDI_LABEL[mapped_key]
+            vdi_services[label] = vdi_services.get(label, 0) + 1
+            continue
 
-        # SQL Server pre-installed → RDS for SQL Server
+        # VDI detection from Type column
+        for vdi_kw, vdi_label in _VDI_LABEL.items():
+            if vdi_kw in vm_type:
+                vdi_services[vdi_label] = vdi_services.get(vdi_label, 0) + 1
+                break
+
+        # Non-EC2 DB service from Mapped DB service column
+        if mapped_raw and mapped_key not in ('ec2', 'na', 'nan', 'none', ''):
+            # Try canonical lookup first
+            canonical = _DB_LABEL.get(mapped_key)
+            if not canonical:
+                # Partial match
+                canonical = next(
+                    (v for k, v in _DB_LABEL.items() if k in mapped_key or mapped_key in k),
+                    mapped_raw   # keep as-is if unknown
+                )
+            db_services[canonical] = db_services.get(canonical, 0) + 1
+
+        # Pre-installed SQL Server fallback (if not already captured via mapped column)
         if sw not in ('NA', 'nan', 'None', '') and 'sql' in sw.lower():
-            rds_sql += 1
+            rds_sql_count += 1
 
     services = []
 
-    # EC2 compute — bulk import only (marked with ec2_only flag)
+    # ── EC2 (Bulk Import only) ─────────────────────────────────────────────────
     services.append({
         'Service Group': 'Compute', 'Service': 'Amazon EC2',
         'Quantity': total_vms, 'placeholder': False,
         'Group': ec2_grp, 'EC2 Group': top_grp, 'Storage GB': 0,
+        'Description': f'{total_vms} EC2 Servers — via Bulk Import',
         'ec2_only': True,
     })
 
-    # CloudWatch — one per VM
+    # ── Monitoring ─────────────────────────────────────────────────────────────
     services.append({
         'Service Group': 'Monitoring', 'Service': 'Amazon CloudWatch',
         'Quantity': total_vms, 'placeholder': False,
         'Group': 'Monitoring', 'EC2 Group': top_grp, 'Storage GB': 0,
+        'Description': f'{total_vms} EC2 Servers monitored',
         'ec2_only': False,
     })
 
-    # AWS Backup — one per VM
+    # ── Backup ─────────────────────────────────────────────────────────────────
     services.append({
         'Service Group': 'Backup & DR', 'Service': 'AWS Backup',
         'Quantity': total_vms, 'placeholder': False,
         'Group': 'Backup & DR', 'EC2 Group': top_grp, 'Storage GB': 0,
+        'Description': f'{total_vms} EC2 Servers backed up',
         'ec2_only': False,
     })
 
-    # Mapped non-EC2 DB services from input (e.g. "RDS for SQL Server", "Aurora")
-    for mapped_svc, count in db_mapped.items():
+    # ── EBS Storage (always separate from EC2) ─────────────────────────────────
+    # Create one entry per distinct EBS type found in the input
+    for ebs_type_key, type_gb in sorted(ebs_by_type.items()):
+        if type_gb <= 0:
+            continue
+        type_gb_rounded = round(type_gb)
+        # Format: "N Servers = X GB\nGP3\nSnapshots: No"
+        if type_gb_rounded >= 1024:
+            storage_disp = f'{type_gb_rounded / 1024:.1f} TB'
+        else:
+            storage_disp = f'{type_gb_rounded:,} GB'
+        ebs_label_display = ebs_type_key.upper()
+        vm_count_for_type = sum(
+            1 for r in records
+            if _map_storage_type(str(r.get('Storage Type') or r.get('Storage Class') or r.get('Disk Type') or 'gp3')) == ebs_type_key
+        )
+        description = f'{vm_count_for_type} Servers = {storage_disp}\n{ebs_label_display}\nSnapshots: No'
         services.append({
-            'Service Group': 'DB Servers', 'Service': mapped_svc,
+            'Service Group': 'Storage',
+            'Service': f'Amazon EBS ({ebs_type_key.upper()})',
+            'Quantity': vm_count_for_type, 'placeholder': False,
+            'Group': 'Storage', 'EC2 Group': top_grp,
+            'Storage GB': type_gb_rounded,
+            'Description': description,
+            'EBS Type': ebs_type_key,
+            'ec2_only': False,
+        })
+
+    # Fallback: if no storage data at all, still add a placeholder
+    if not any(s.get('Service Group') == 'Storage' for s in services):
+        services.append({
+            'Service Group': 'Storage', 'Service': 'Amazon EBS (GP3)',
+            'Quantity': total_vms, 'placeholder': True,
+            'Group': 'Storage', 'EC2 Group': top_grp, 'Storage GB': 0,
+            'Description': f'{total_vms} Servers = TBD GB\nGP3\nSnapshots: No',
+            'EBS Type': 'gp3', 'ec2_only': False,
+        })
+
+    # ── DB Services from input mapping ─────────────────────────────────────────
+    for svc_name, count in db_services.items():
+        services.append({
+            'Service Group': 'DB Servers', 'Service': svc_name,
             'Quantity': count, 'placeholder': False,
             'Group': 'DB Servers', 'EC2 Group': top_grp, 'Storage GB': 0,
+            'Description': f'{count} database instances',
             'ec2_only': False,
         })
 
-    # Pre-installed SQL Server → RDS for SQL Server (if not already in mapped)
-    if rds_sql > 0 and 'RDS for SQL Server' not in db_mapped and 'Amazon RDS' not in db_mapped:
+    # Pre-installed SQL Server fallback (only if not already captured via mapped column)
+    rds_sql_already = sum(
+        s['Quantity'] for s in services
+        if 'sql server' in s['Service'].lower() or 'sql' in s['Service'].lower()
+    )
+    if rds_sql_count > 0 and rds_sql_already == 0:
         services.append({
             'Service Group': 'DB Servers', 'Service': 'Amazon RDS for SQL Server',
-            'Quantity': rds_sql, 'placeholder': False,
+            'Quantity': rds_sql_count, 'placeholder': False,
             'Group': 'DB Servers', 'EC2 Group': top_grp, 'Storage GB': 0,
+            'Description': f'{rds_sql_count} SQL Server instances',
             'ec2_only': False,
         })
 
-    # EBS Storage — separate entry, gp3, no snapshot, total GB from input
-    ebs_gb = round(total_storage_gb) if total_storage_gb > 0 else 0
-    services.append({
-        'Service Group': 'Storage', 'Service': 'Amazon EBS (gp3)',
-        'Quantity': total_vms, 'placeholder': False,
-        'Group': 'Storage', 'EC2 Group': top_grp, 'Storage GB': ebs_gb,
-        'ec2_only': False,
-    })
-
-    # Workspace services
-    if workspace_count > 0:
+    # ── VDI / End User Computing ───────────────────────────────────────────────
+    for vdi_svc, count in vdi_services.items():
         services.append({
-            'Service Group': 'End User Computing', 'Service': 'Amazon WorkSpaces',
-            'Quantity': workspace_count, 'placeholder': False,
+            'Service Group': 'End User Computing', 'Service': vdi_svc,
+            'Quantity': count, 'placeholder': False,
             'Group': 'End User Computing', 'EC2 Group': top_grp, 'Storage GB': 0,
+            'Description': f'{count} virtual desktops',
             'ec2_only': False,
         })
 
-    # ALB + WAF for large prod fleets
+    # ── Networking / Security for large prod fleets ────────────────────────────
     if prod_count > 5:
         services.append({
             'Service Group': 'Networking', 'Service': 'Application Load Balancer',
             'Quantity': 1, 'placeholder': False,
             'Group': 'Networking', 'EC2 Group': top_grp, 'Storage GB': 0,
+            'Description': 'Production fleet load balancing',
             'ec2_only': False,
         })
         services.append({
             'Service Group': 'Security', 'Service': 'AWS WAF',
             'Quantity': 1, 'placeholder': False,
             'Group': 'Security', 'EC2 Group': top_grp, 'Storage GB': 0,
+            'Description': 'Web Application Firewall',
             'ec2_only': False,
         })
 
@@ -1051,20 +1188,20 @@ def generate_smc_file(services, output_file):
 
     # ── Sheet 2: Flat SMC import list (non-EC2 services only) ─────────────────
     ws = wb.create_sheet('SMC Services')
-    _hdr_row(ws, ['Service Group', 'Service', 'Quantity', 'Storage GB (gp3)', 'Notes'], hdr_fill)
+    _hdr_row(ws, ['Service Group', 'Service', 'Quantity', 'Storage GB', 'EBS Type', 'Description / Notes'], hdr_fill)
 
     smc_svcs = [s for s in services if not s.get('ec2_only')]
     for svc in smc_svcs:
         storage_gb = svc.get('Storage GB', 0) or ''
-        note = ''
-        if svc.get('Storage GB', 0):
-            note = f"{svc['Storage GB']:,} GB gp3, no snapshot"
+        ebs_type   = svc.get('EBS Type', '') or ''
+        desc       = svc.get('Description', '') or ''
         ws.append([
             svc.get('Service Group', ''),
             svc.get('Service', ''),
             svc.get('Quantity', 0),
             storage_gb,
-            note,
+            ebs_type.upper() if ebs_type else '',
+            desc,
         ])
         if svc.get('placeholder'):
             for cell in ws[ws.max_row]:
@@ -1072,6 +1209,39 @@ def generate_smc_file(services, output_file):
                 cell.font = Font(italic=True, color='808080')
 
     _autofit(ws)
+
+    # ── Sheet 3: Hierarchy with EBS descriptions ───────────────────────────────
+    ws2 = wb.create_sheet('Calculator Hierarchy')
+    _hdr_row(ws2, ['Hierarchy Level', 'Name', 'Quantity', 'Description'], hdr_fill)
+    ws2.append(['My Estimates', '', '', ''])
+    for cell in ws2[ws2.max_row]:
+        cell.font = Font(bold=True, size=12)
+
+    seen_top = set()
+    for svc in services:
+        tg = svc.get('EC2 Group', '')
+        if tg and tg not in seen_top:
+            ws2.append([f'  └── Top Group', tg, '', ''])
+            for cell in ws2[ws2.max_row]:
+                cell.font = Font(bold=True, color='FFFFFF', size=11)
+                cell.fill = grp_fill
+            # EC2 sub-group
+            ec2_svc = next((s for s in services if s.get('ec2_only')), None)
+            if ec2_svc:
+                ws2.append([f'      └── EC2 Group', ec2_svc.get('Group', ''), ec2_svc.get('Quantity', 0), ec2_svc.get('Description', '')])
+                for cell in ws2[ws2.max_row]:
+                    cell.fill = ec2_fill
+                    cell.font = Font(italic=True, color='2F7A2F')
+            seen_top.add(tg)
+
+        sg = svc.get('Service Group', '')
+        desc = svc.get('Description', '')
+        if not svc.get('ec2_only'):
+            ws2.append([f'      └── {sg}', svc.get('Service', ''), svc.get('Quantity', 0), desc])
+            for cell in ws2[ws2.max_row]:
+                cell.fill = smc_fill
+
+    _autofit(ws2)
 
     wb.save(str(output_file))
     return len(smc_svcs)
@@ -1406,6 +1576,21 @@ def _ebs_storage_type_label(ebs):
         'st1': 'Storage Throughput Optimized HDD st1',
         'sc1': 'Storage Cold HDD sc1',
     }.get(str(ebs).lower(), 'Storage General Purpose gp3 GB Mo')
+
+
+def _map_storage_type(storage_class_str):
+    """Map input storage class descriptions to EBS volume type keys.
+    High Performance → io2, Standard SSD → gp3,
+    Throughput Optimized → st1, Cold Storage → sc1."""
+    s = str(storage_class_str or '').strip().lower()
+    if any(x in s for x in ('high performance', 'high perf', 'io2', 'io1', 'provisioned iops')):
+        return 'io2'
+    if any(x in s for x in ('throughput', 'st1', 'hdd')):
+        return 'st1'
+    if any(x in s for x in ('cold', 'sc1', 'archive')):
+        return 'sc1'
+    # Standard SSD / gp3 / gp2 / default
+    return 'gp3'
 
 
 def _build_ec2_service(inst, scenario_key, region, region_name):
@@ -2694,18 +2879,29 @@ def handle_start_run(data):
                     row.get('DNS Name') or row.get('Description') or f'VM-{i+1}'
                 ).strip()
 
+                # Storage: read from input, fall back to 100 GB
+                _raw_storage = row.get('Storage in GB') or row.get('Storage (GB)') or row.get('Disk (GB)') or 100
+                try:
+                    _ebs_gb = int(float(_raw_storage))
+                except (ValueError, TypeError):
+                    _ebs_gb = 100
+                _ebs_gb = max(_ebs_gb, 1)
+                # Storage type: read from input if present, else default gp3
+                _raw_st = row.get('Storage Type') or row.get('Storage Class') or row.get('Disk Type') or 'gp3'
+                _ebs_type = _map_storage_type(str(_raw_st))
+
                 _vm_snapshot.append({
-                    'hostname':            _vm_name,
-                    'instance_type':       str(inst_type),
-                    'os':                  os_str,
-                    'tenancy':             ten_str,
-                    'quantity':            1,
-                    'ebs_type':            'gp3',
-                    'ebs_gb':              100,
-                    'od_price_per_hr':     od_ph,
+                    'hostname':              _vm_name,
+                    'instance_type':         str(inst_type),
+                    'os':                    os_str,
+                    'tenancy':               ten_str,
+                    'quantity':              1,
+                    'ebs_type':              _ebs_type,
+                    'ebs_gb':                _ebs_gb,
+                    'od_price_per_hr':       od_ph,
                     'selected_price_per_hr': float(selected_ph) if selected_ph else od_ph,
-                    'purchase_key':        purchase_key,
-                    'app_name':            _app_name,
+                    'purchase_key':          purchase_key,
+                    'app_name':              _app_name,
                 })
 
             _bulk_files_list = bulk_files if len(records) > 4000 else [bulk_fn]
