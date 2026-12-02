@@ -1073,12 +1073,11 @@ async function generateCalculatorEstimate(){
     if(data.error && !data.urls){
       throw new Error(data.error);
     }
-    // Show URLs
+    // Show URLs — use server-provided labels so they reflect the run's upfront option
     const urls = data.urls || {};
-    const labels = {on_demand:'On-Demand', sp_1yr:'1-Year No Upfront RI', sp_3yr:'3-Year No Upfront RI'};
     let html = '<div style="font-weight:700;color:var(--aws);margin-bottom:6px"><i class="fa-solid fa-check-circle"></i> Estimates ready — opening in new tabs…</div>';
     Object.entries(urls).forEach(([k,v])=>{
-      html += '<div style="margin:3px 0"><a href="'+v.url+'" target="_blank" rel="noopener" style="color:var(--aws);text-decoration:none;font-weight:600">'+(labels[k]||k)+'</a><span style="color:var(--t3);margin-left:6px;font-size:10px">↗ '+v.url+'</span></div>';
+      html += '<div style="margin:3px 0"><a href="'+v.url+'" target="_blank" rel="noopener" style="color:var(--aws);text-decoration:none;font-weight:600">'+v.label+'</a><span style="color:var(--t3);margin-left:6px;font-size:10px">↗ '+v.url+'</span></div>';
     });
     if(data.errors && data.errors.length){
       html += '<div style="color:#ff6b6b;margin-top:6px;font-size:10px">Partial errors: '+data.errors.join('; ')+'</div>';

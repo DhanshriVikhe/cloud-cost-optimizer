@@ -653,15 +653,18 @@ def resolve_target_dims(calc_mode, vcpu, memory):
 
 
 
-# ── Purchasing option → Bulk Import label (Compute Savings Plan format) ─────────
-# Exact values from VH Calc Input sheet column A of the official template
+# ── Purchasing option → Bulk Import label (Reserved Instance format) ──────────
+# Uses "Reserved Instance" labels — these match the TermType/LeaseContractLength/
+# PurchaseOption terms stored in MongoDB. The old "Compute Savings Plan" labels
+# caused cost discrepancies because CSP and RI have different discount rates;
+# using RI labels ensures the Calculator bulk import prices match the optimizer.
 BULK_PURCHASE_MAP = {
-    "3yr_no_upfront":      "3 Yr No Upfront Compute Savings Plan",
-    "3yr_partial_upfront": "3 Yr Partial Upfront Compute Savings Plan",
-    "3yr_all_upfront":     "3 Yr All Upfront Compute Savings Plan",
-    "1yr_no_upfront":      "1 Yr No Upfront Compute Savings Plan",
-    "1yr_partial_upfront": "1 Yr Partial Upfront Compute Savings Plan",
-    "1yr_all_upfront":     "1 Yr All Upfront Compute Savings Plan",
+    "3yr_no_upfront":      "3 Yr No Upfront Reserved Instance",
+    "3yr_partial_upfront": "3 Yr Partial Upfront Reserved Instance",
+    "3yr_all_upfront":     "3 Yr All Upfront Reserved Instance",
+    "1yr_no_upfront":      "1 Yr No Upfront Reserved Instance",
+    "1yr_partial_upfront": "1 Yr Partial Upfront Reserved Instance",
+    "1yr_all_upfront":     "1 Yr All Upfront Reserved Instance",
     "on_demand":           "On-Demand",
 }
 
@@ -1273,12 +1276,24 @@ def _build_ec2_service(inst, scenario_key, region, region_name):
     hostname    = str(inst.get('hostname', '') or '')
     storage_type_val = _ebs_storage_type_label(ebs_type)
 
+    # Derive upfront payment option from the run's purchase_key stored in snapshot
+    sel_pk = str(inst.get('purchase_key', '') or '')
+    _upfront_map = {
+        '3yr_no_upfront': 'None', '3yr_partial_upfront': 'Partial', '3yr_all_upfront': 'All',
+        '1yr_no_upfront': 'None', '1yr_partial_upfront': 'Partial', '1yr_all_upfront': 'All',
+    }
+    _upfront_label_map = {'None': 'No Upfront', 'Partial': 'Partial Upfront', 'All': 'All Upfront'}
+
     if scenario_key == 'sp_1yr':
-        pricing_value = {'selectedOption': 'standard', 'term': '1 Year', 'upfrontPayment': 'None'}
-        pricing_label = 'Reserved - Standard, 1 Yr, No Upfront'
+        upfront = _upfront_map.get(sel_pk, 'None') if sel_pk.startswith('1yr') else 'None'
+        upfront_label = _upfront_label_map.get(upfront, 'No Upfront')
+        pricing_value = {'selectedOption': 'standard', 'term': '1 Year', 'upfrontPayment': upfront}
+        pricing_label = f'Reserved - Standard, 1 Yr, {upfront_label}'
     elif scenario_key == 'sp_3yr':
-        pricing_value = {'selectedOption': 'standard', 'term': '3 Year', 'upfrontPayment': 'None'}
-        pricing_label = 'Reserved - Standard, 3 Yr, No Upfront'
+        upfront = _upfront_map.get(sel_pk, 'None') if sel_pk.startswith('3yr') else 'None'
+        upfront_label = _upfront_label_map.get(upfront, 'No Upfront')
+        pricing_value = {'selectedOption': 'standard', 'term': '3 Year', 'upfrontPayment': upfront}
+        pricing_label = f'Reserved - Standard, 3 Yr, {upfront_label}'
     else:
         pricing_value = {'selectedOption': 'on-demand', 'term': '1 year', 'utilizationValue': '100', 'utilizationUnit': '%Utilized/Month'}
         pricing_label = 'On-Demand Utilization: 100 %Utilized/Month'
@@ -1638,10 +1653,18 @@ def generate_calculator_estimate(client_id, run_id):
     if not vm_snapshot:
         return jsonify({'error': 'No VM snapshot found for this run. Please re-run the optimizer to enable calculator generation.'}), 400
 
+    # Build scenario labels from the run's actual purchase_key so the RI
+    # variant shown in the calculator matches the upfront option the user chose.
+    run_pk = run.get('purchase_key', '3yr_no_upfront')
+    _upfront_labels = {
+        'no_upfront': 'No Upfront', 'partial_upfront': 'Partial Upfront', 'all_upfront': 'All Upfront',
+    }
+    _pk_upfront_suffix = '_'.join(run_pk.split('_')[1:]) if '_' in run_pk else 'no_upfront'
+    upfront_label = _upfront_labels.get(_pk_upfront_suffix, 'No Upfront')
     scenarios = [
         ('on_demand', 'On-Demand'),
-        ('sp_1yr',    '1 Year No Upfront'),
-        ('sp_3yr',    '3 Year No Upfront'),
+        ('sp_1yr',    f'1 Year {upfront_label} Reserved Instance'),
+        ('sp_3yr',    f'3 Year {upfront_label} Reserved Instance'),
     ]
     results = {}
     errors  = []
