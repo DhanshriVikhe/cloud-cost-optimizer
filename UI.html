@@ -708,6 +708,15 @@ html,body{width:100%;height:100vh;background:var(--bg);font-family:'Outfit',sans
       <div class="panel"><div class="p-hdr"><div class="p-title"><span class="p-dot" style="background:var(--tl)"></span>Group Breakdown</div></div><div class="p-body"><div class="grp-list" id="grpList"></div></div></div>
     </div>
 
+    <!-- SMC Service Hierarchy -->
+    <div class="panel" id="smcHierarchyPanel" style="display:none">
+      <div class="p-hdr"><div class="p-title"><span class="p-dot" style="background:var(--pk)"></span>SMC Service Hierarchy</div></div>
+      <div class="p-body">
+        <div style="font-size:9px;color:var(--t3);font-family:'JetBrains Mono',monospace;text-transform:uppercase;letter-spacing:1.2px;margin-bottom:8px">Discovered AWS services by group</div>
+        <div id="smcHierarchyList" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px"></div>
+      </div>
+    </div>
+
     <!-- Cost charts -->
     <div class="dash2">
       <div class="panel"><div class="p-hdr"><div class="p-title"><span class="p-dot" style="background:var(--aws)"></span>AWS Monthly Cost — On-Demand vs Selected Plan</div></div><div class="p-body" style="padding-bottom:12px"><div style="position:relative;height:150px"><canvas id="costChart" role="img" aria-label="Cost chart"></canvas></div></div></div>
@@ -1205,6 +1214,33 @@ function renderDash(s,clientId,runId,filename,bulkFn,reportFn,smcFn,bulkFiles){
   new Chart(document.getElementById('costChart'),{type:'bar',data:{labels:['Est. On-Demand/mo','Selected Plan/mo'],datasets:[{data:[estOnDemandPm,s.total_aws_pm],backgroundColor:['rgba(255,153,0,.35)','rgba(255,153,0,.85)'],borderColor:['rgba(255,153,0,.5)','rgba(255,153,0,.95)'],borderWidth:1,borderRadius:4}]},options:{...co,scales:{...co.scales,y:{...co.scales.y,ticks:{...co.scales.y.ticks,callback:v=>'$'+(v/1000).toFixed(0)+'K'}}}}});
   const ex2=Chart.getChart(document.getElementById('famCostChart'));if(ex2)ex2.destroy();
   new Chart(document.getElementById('famCostChart'),{type:'bar',data:{labels:['Compute Opt.','General Purp.','Memory Opt.'],datasets:[{label:'Count',data:['Compute optimized','General purpose','Memory optimized'].map(f=>fb[f]||0),backgroundColor:['rgba(79,195,247,.7)','rgba(108,99,255,.7)','rgba(255,107,157,.7)'],borderColor:['rgba(79,195,247,.9)','rgba(108,99,255,.9)','rgba(255,107,157,.9)'],borderWidth:1,borderRadius:4}]},options:{...co}});
+  // SMC Service Hierarchy
+  const smcH = s.smc_hierarchy || {};
+  const smcPanel = document.getElementById('smcHierarchyPanel');
+  const smcList = document.getElementById('smcHierarchyList');
+  if(Object.keys(smcH).length){
+    smcPanel.style.display='';
+    const grpColors={'Compute':'var(--i)','Storage':'var(--sky)','Database Services':'var(--pk)',
+      'WorkSpaces Services':'var(--am)','Foundation Services':'var(--tl)',
+      'Networking Services':'var(--i2)','Security Services':'var(--red)',
+      'Backup Services':'var(--yl)'};
+    const grpIcons={'Compute':'fa-server','Storage':'fa-hard-drive','Database Services':'fa-database',
+      'WorkSpaces Services':'fa-desktop','Foundation Services':'fa-layer-group',
+      'Networking Services':'fa-network-wired','Security Services':'fa-shield-halved',
+      'Backup Services':'fa-clock-rotate-left'};
+    smcList.innerHTML='';
+    Object.entries(smcH).forEach(([grp,svcs])=>{
+      const col=grpColors[grp]||'var(--t2)';
+      const ico=grpIcons[grp]||'fa-cube';
+      const totalQty=svcs.reduce((a,s)=>a+s.qty,0);
+      let inner=svcs.map(s=>'<div style="display:flex;justify-content:space-between;padding:2px 0;font-size:10px"><span style="color:var(--t2)">'+s.name+'</span><span style="color:var(--t1);font-weight:600">'+s.qty+'</span></div>').join('');
+      smcList.innerHTML+='<div style="background:var(--s3);border:1px solid var(--br);border-radius:8px;padding:10px 12px">'+
+        '<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px"><i class="fa-solid '+ico+'" style="font-size:12px;color:'+col+'"></i><span style="font-size:11px;font-weight:700;color:'+col+'">'+grp+'</span><span style="margin-left:auto;font-family:JetBrains Mono,monospace;font-size:10px;color:var(--t3)">'+totalQty+' total</span></div>'+
+        inner+'</div>';
+    });
+  } else {
+    smcPanel.style.display='none';
+  }
   renderClientHistory(clientId);
 }
 
