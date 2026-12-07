@@ -2319,26 +2319,38 @@ def validate_region_services(region, smc_services):
 
 def _build_ebs_service(ebs_type, total_gb, num_volumes, region, region_name):
     """Build a standalone EBS storage service payload for the AWS Calculator.
-    Uses volume-based modeling: Number of Volumes, Volume Size per volume."""
+    Uses volume-based modeling: Number of Volumes, Volume Size per volume.
+    Uses AmazonEBS serviceCode with 'template' estimateFor (matches working format)."""
     type_labels = {
-        'gp3': ('General Purpose SSD (gp3)', 'ebs_gp3', 'General Purpose'),
-        'gp2': ('General Purpose SSD (gp2)', 'ebs_gp2', 'General Purpose'),
-        'io2': ('Provisioned IOPS SSD (io2)', 'ebs_io2', 'Provisioned IOPS'),
-        'io1': ('Provisioned IOPS SSD (io1)', 'ebs_io1', 'Provisioned IOPS'),
-        'st1': ('Throughput Optimized HDD (st1)', 'ebs_st1', 'Throughput Optimized HDD'),
-        'sc1': ('Cold HDD (sc1)', 'ebs_sc1', 'Cold HDD'),
+        'gp3': 'General Purpose SSD (gp3)',
+        'gp2': 'General Purpose SSD (gp2)',
+        'io2': 'Provisioned IOPS SSD (io2)',
+        'io1': 'Provisioned IOPS SSD (io1)',
+        'st1': 'Throughput Optimized HDD (st1)',
+        'sc1': 'Cold HDD (sc1)',
     }
-    label, est_for, workload_type = type_labels.get(ebs_type,
-        ('General Purpose SSD (gp3)', 'ebs_gp3', 'General Purpose'))
+    storage_type_map = {
+        'gp3': 'General Purpose', 'gp2': 'General Purpose',
+        'io2': 'Provisioned IOPS', 'io1': 'Provisioned IOPS',
+        'st1': 'Throughput Optimized HDD', 'sc1': 'Cold HDD',
+    }
+    label = type_labels.get(ebs_type, 'General Purpose SSD (gp3)')
+    storage_type_val = storage_type_map.get(ebs_type, 'General Purpose')
     vol_size_gb = round(total_gb / num_volumes) if num_volumes > 0 else total_gb
     if total_gb >= 1024:
         stor_disp = f'{total_gb / 1024:.3f} TB'
     else:
         stor_disp = f'{total_gb:,} GB'
+
+    ebs_rate = EC2_TCO_EBS_GB_MONTH_RATE.get(ebs_type, 0.08)
+    monthly_cost = round(total_gb * ebs_rate, 2)
+
     calc_components = {
-        'numberOfVolumes': _ev(str(num_volumes)),
-        'storageAmount': _evu(str(vol_size_gb), 'gb|month'),
-        'snapshotAmount': _evu('0', 'gb|month'),
+        'numberOfVolumes':   _ev(str(num_volumes)),
+        'storageType':       _ev(storage_type_val),
+        'storageAmount':     _evu(str(vol_size_gb), 'gb|month'),
+        'snapshotFrequency': _ev('0'),
+        'snapshotAmount':    _evu('0', 'gb|month'),
     }
     if ebs_type in ('io1', 'io2'):
         calc_components['iopsAmount'] = _ev('3000')
@@ -2346,12 +2358,12 @@ def _build_ebs_service(ebs_type, total_gb, num_volumes, region, region_name):
         calc_components['iopsAmount'] = _ev('3000')
         calc_components['throughputAmount'] = _evu('125', 'mibps')
     return {
-        'serviceCode': 'AmazonEBS', 'region': region, 'estimateFor': est_for,
+        'serviceCode': 'AmazonEBS', 'region': region, 'estimateFor': 'template',
         'version': '0.0.30',
         'description': f'{num_volumes} Servers = {stor_disp}\n{ebs_type.upper()}\nSnapshots: No',
-        'serviceName': f'Amazon EBS - {label}', 'regionName': region_name,
-        'serviceCost': {'monthly': 0, 'upfront': 0},
-        'configSummary': f'Number of Volumes ({num_volumes}), Volume Size ({vol_size_gb} GB), Workload Type ({workload_type})',
+        'serviceName': f'Amazon Elastic Block Store (EBS)', 'regionName': region_name,
+        'serviceCost': {'monthly': monthly_cost, 'upfront': 0},
+        'configSummary': f'Number of Volumes ({num_volumes}), Volume Size ({vol_size_gb} GB), Storage type ({storage_type_val})',
         'calculationComponents': calc_components,
     }
 
@@ -2361,42 +2373,68 @@ def _build_rds_service(svc_name, region, region_name,
                        az_mode='Multi-AZ', storage_gb=100, hostname='',
                        source_vcpu=0, source_mem_gb=0):
     """Build a per-row RDS service payload for the AWS Calculator.
-    Each source DB row becomes one calculator service entry."""
-    svc_code_map = {
-        'Amazon RDS for SQL Server':    ('amazonRDS', 'rds_sqlserver'),
-        'Amazon RDS for Oracle':        ('amazonRDS', 'rds_oracle'),
-        'Amazon RDS for MySQL':         ('amazonRDS', 'rds_mysql'),
-        'Amazon RDS for PostgreSQL':    ('amazonRDS', 'rds_postgresql'),
-        'Amazon RDS for MariaDB':       ('amazonRDS', 'rds_mariadb'),
-        'Amazon Aurora':                ('amazonAurora', 'aurora'),
-        'Amazon Aurora (MySQL compatible)':      ('amazonAurora', 'aurora_mysql'),
-        'Amazon Aurora (PostgreSQL compatible)':  ('amazonAurora', 'aurora_pg'),
-        'Amazon DocumentDB':            ('amazonDocumentDB', 'documentdb'),
-        'Amazon ElastiCache':           ('AmazonElastiCache', 'elasticache'),
-        'Amazon DynamoDB':              ('amazonDynamoDB', 'dynamodb'),
-        'Amazon Redshift':              ('amazonRedshift', 'redshift'),
-        'Amazon OpenSearch Service':    ('amazonOpenSearchService', 'opensearch'),
-        'Amazon Neptune':               ('amazonNeptune', 'neptune'),
+    Each source DB row becomes one calculator service entry.
+    Uses AmazonRDS serviceCode with correct calculationComponents field names."""
+    # Map to AWS Calculator's internal engine/edition identifiers
+    _engine_map = {
+        'Amazon RDS for SQL Server':   ('sqlSe', 'SQL Server'),
+        'Amazon RDS for Oracle':       ('oracle', 'Oracle'),
+        'Amazon RDS for MySQL':        ('mySQL', 'MySQL'),
+        'Amazon RDS for PostgreSQL':   ('psql', 'PostgreSQL'),
+        'Amazon RDS for MariaDB':      ('mariaDB', 'MariaDB'),
     }
-    svc_code, est_for = svc_code_map.get(svc_name, ('amazonRDS', 'rds'))
+    _edition_map_sql = {
+        'Standard':   'se',  'Enterprise': 'ee',
+        'Web':        'web', 'Express':    'ex',
+    }
+    _edition_map_oracle = {
+        'Standard Two': 'se2', 'Standard One': 'se1', 'Enterprise': 'ee',
+    }
+
+    engine_key, engine_label = _engine_map.get(svc_name, ('mySQL', 'MySQL'))
+
+    if 'SQL Server' in svc_name:
+        edition_key = _edition_map_sql.get(edition, 'se')
+        db_engine_val = f'SQL Server ({edition})'
+    elif 'Oracle' in svc_name:
+        edition_key = _edition_map_oracle.get(edition, 'se2')
+        db_engine_val = f'Oracle ({edition})'
+    else:
+        edition_key = ''
+        db_engine_val = engine_label
+
+    deployment = 'Multi-AZ (DB instance)' if az_mode == 'Multi-AZ' else 'Single-AZ'
     stor_disp = f'{storage_gb/1024:.1f} TB' if storage_gb >= 1024 else f'{round(storage_gb):,} GB'
     edition_tag = f' ({edition})' if edition else ''
     label = hostname or svc_name
-    desc = f'{label}{edition_tag}\n{rds_instance_type} | {az_mode} | {source_vcpu} vCPU, {source_mem_gb:.0f} GB RAM, {stor_disp}'
-    config = f'{rds_instance_type}, {az_mode}, {edition_tag.strip()}, {stor_disp} storage'
-    deployment = 'Multi-AZ' if az_mode == 'Multi-AZ' else 'Single-AZ'
+    desc = f'{label}{edition_tag} | {rds_instance_type} | {az_mode} | {source_vcpu} vCPU, {source_mem_gb:.0f} GB RAM, {stor_disp}'
+    config = (f'DB engine ({db_engine_val}), Instance ({rds_instance_type}), '
+              f'Deployment ({deployment}), Storage (gp3, {round(storage_gb)} GB)')
+
     return {
-        'serviceCode': svc_code, 'region': region, 'estimateFor': est_for,
-        'version': '0.0.1', 'description': desc,
-        'serviceName': svc_name, 'regionName': region_name,
+        'serviceCode': 'AmazonRDS', 'region': region, 'estimateFor': 'template',
+        'version': '0.0.68',
+        'description': desc,
+        'serviceName': 'Amazon RDS for SQL Server' if 'SQL Server' in svc_name
+                       else 'Amazon RDS for Oracle' if 'Oracle' in svc_name
+                       else 'Amazon Relational Database Service (RDS)',
+        'regionName': region_name,
         'serviceCost': {'monthly': 0, 'upfront': 0},
         'configSummary': config,
         'calculationComponents': {
-            'instanceCount': _ev('1'),
-            'instanceType': _ev(rds_instance_type),
-            'deploymentOption': _ev(deployment),
-            'databaseEdition': _ev(edition or 'Standard'),
-            'storageAmount': _evu(str(round(storage_gb)), 'gb'),
+            'databaseEngine':              _ev(db_engine_val),
+            'selectedDBEngine':            _ev(engine_key),
+            'quantityOfRdsInstances':      _ev('1'),
+            'instanceType':                _ev(rds_instance_type),
+            'deploymentOption':            _ev(deployment),
+            'leaseContractLength':         _ev('OnDemand'),
+            'purchaseOption':              _ev('No Upfront'),
+            'rdsStorageType':              _ev('General Purpose (GP3)'),
+            'rdsStorageAmount':            _evu(str(round(storage_gb)), 'gb|month'),
+            'rdsProvisionedIops':          _ev('3000'),
+            'rdsStorageThroughput':        _evu('125', 'mibps'),
+            'rdsMySqlBackupStorage':       _evu('0', 'gb|month'),
+            'rdsProxyInstances':           _ev('0'),
         },
     }
 
@@ -2404,18 +2442,37 @@ def _build_rds_service(svc_name, region, region_name,
 def _build_workspaces_service(svc_name, region, region_name,
                               bundle='Standard', hostname='',
                               source_vcpu=0, source_mem_gb=0):
-    """Build a per-row WorkSpaces service payload for the AWS Calculator."""
+    """Build a per-row WorkSpaces service payload for the AWS Calculator.
+    Uses AmazonWorkSpaces serviceCode with correct calculationComponents."""
+    _bundle_map = {
+        'Value':       ('value', 'Value'),
+        'Standard':    ('standard', 'Standard'),
+        'Performance': ('performance', 'Performance'),
+        'Power':       ('power', 'Power'),
+        'PowerPro':    ('powerpro', 'PowerPro'),
+        'Graphics.g4dn':    ('graphics_g4dn', 'Graphics.g4dn'),
+        'GraphicsPro.g4dn': ('graphicspro_g4dn', 'GraphicsPro.g4dn'),
+    }
+    bundle_key, bundle_label = _bundle_map.get(bundle, ('standard', 'Standard'))
     label = hostname or svc_name
-    desc = f'{label} | {bundle} bundle | {source_vcpu} vCPU, {source_mem_gb:.0f} GB RAM'
+    desc = f'{label} | {bundle_label} bundle | {source_vcpu} vCPU, {source_mem_gb:.0f} GB RAM'
     return {
-        'serviceCode': 'AmazonWorkSpaces', 'region': region, 'estimateFor': 'workspaces',
-        'version': '0.0.1', 'description': desc,
-        'serviceName': svc_name, 'regionName': region_name,
+        'serviceCode': 'AmazonWorkSpaces', 'region': region, 'estimateFor': 'template',
+        'version': '0.0.30',
+        'description': desc,
+        'serviceName': 'Amazon WorkSpaces',
+        'regionName': region_name,
         'serviceCost': {'monthly': 0, 'upfront': 0},
-        'configSummary': f'{bundle} bundle',
+        'configSummary': f'Bundle ({bundle_label}), Billing (Monthly), License (Included)',
         'calculationComponents': {
-            'numberOfWorkSpaces': _ev('1'),
-            'bundleType': _ev(bundle),
+            'numberOfWorkSpaces':    _ev('1'),
+            'bundle':                _ev(bundle_label),
+            'operatingSystem':       _ev('Windows'),
+            'license':               _ev('Included'),
+            'billingOption':         _ev('Monthly'),
+            'rootVolumeSize':        _evu('80', 'gb'),
+            'userVolumeSize':        _evu('50', 'gb'),
+            'workSpacesRunningMode': _ev('Always On'),
         },
     }
 
@@ -2497,20 +2554,24 @@ def _build_calculator_payload(estimate_name, scenario_key, region, instances,
         ebs_by_type[et]['gb'] += gb
         ebs_by_type[et]['count'] += 1
 
+    storage_monthly = 0.0
     if ebs_by_type:
         storage_services = {}
         for et, info in sorted(ebs_by_type.items()):
             if info['gb'] > 0:
-                storage_services[_calc_new_id('EBS')] = _build_ebs_service(
-                    et, info['gb'], info['count'], region, region_name)
+                ebs_svc = _build_ebs_service(et, info['gb'], info['count'], region, region_name)
+                storage_services[_calc_new_id('EBS')] = ebs_svc
+                storage_monthly += float(ebs_svc['serviceCost']['monthly'] or 0)
+        storage_monthly = round(storage_monthly, 2)
         if storage_services:
             top_children[_calc_new_id('StorageGroup')] = {
                 'name': 'Storage',
                 'services': storage_services,
                 'groups': {},
-                'groupSubtotal': {'monthly': 0, 'upfront': 0},
-                'totalCost':     {'monthly': 0, 'upfront': 0},
+                'groupSubtotal': {'monthly': storage_monthly, 'upfront': 0},
+                'totalCost':     {'monthly': storage_monthly, 'upfront': 0},
             }
+    plan_monthly += storage_monthly
 
     # ── Database Services group (per-row, sized from source) ────────────────
     if db_instances:
