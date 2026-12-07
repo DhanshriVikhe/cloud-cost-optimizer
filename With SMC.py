@@ -2132,12 +2132,19 @@ def _build_foundational_services(region, region_name):
 
 
 def _build_smc_hierarchy_summary(smc_services):
-    """Build a compact hierarchy dict for the UI from SMC services list."""
+    """Build a compact hierarchy dict for the UI from SMC services list.
+    Aggregates per-row services (DB, WorkSpaces) by service name for display."""
     hierarchy = {}
+    agg = {}
     for svc in smc_services:
         grp = svc.get('Service Group', 'Other')
         name = svc.get('Service', 'Unknown')
         qty = svc.get('Quantity', 0)
+        key = (grp, name)
+        if key not in agg:
+            agg[key] = 0
+        agg[key] += qty
+    for (grp, name), qty in agg.items():
         if grp not in hierarchy:
             hierarchy[grp] = []
         hierarchy[grp].append({'name': name, 'qty': qty})
