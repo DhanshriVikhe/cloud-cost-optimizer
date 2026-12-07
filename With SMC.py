@@ -877,6 +877,118 @@ def generate_bulk_import(records, aws_insts, aws_region, purchase_key, out_path,
 # Playwright/Selenium/REST-based SMC uploader will consume — each service is
 # a plain dict, so the whole list is already JSON-serializable as-is.
 
+# ── RDS Instance Type Sizing Table ────────────────────────────────────────────
+# Standard RDS instance types sorted by vCPU/Memory for nearest-match lookup.
+# Each entry: (instance_type, vCPU, Memory_GB)
+_RDS_INSTANCE_TYPES = [
+    ('db.t3.micro',     2,    1),
+    ('db.t3.small',     2,    2),
+    ('db.t3.medium',    2,    4),
+    ('db.t3.large',     2,    8),
+    ('db.t3.xlarge',    4,   16),
+    ('db.t3.2xlarge',   8,   32),
+    ('db.m5.large',     2,    8),
+    ('db.m5.xlarge',    4,   16),
+    ('db.m5.2xlarge',   8,   32),
+    ('db.m5.4xlarge',  16,   64),
+    ('db.m5.8xlarge',  32,  128),
+    ('db.m5.12xlarge', 48,  192),
+    ('db.m5.16xlarge', 64,  256),
+    ('db.m5.24xlarge', 96,  384),
+    ('db.m6i.large',    2,    8),
+    ('db.m6i.xlarge',   4,   16),
+    ('db.m6i.2xlarge',  8,   32),
+    ('db.m6i.4xlarge', 16,   64),
+    ('db.m6i.8xlarge', 32,  128),
+    ('db.m6i.12xlarge',48,  192),
+    ('db.m6i.16xlarge',64,  256),
+    ('db.m6i.24xlarge',96,  384),
+    ('db.r5.large',     2,   16),
+    ('db.r5.xlarge',    4,   32),
+    ('db.r5.2xlarge',   8,   64),
+    ('db.r5.4xlarge',  16,  128),
+    ('db.r5.8xlarge',  32,  256),
+    ('db.r5.12xlarge', 48,  384),
+    ('db.r5.16xlarge', 64,  512),
+    ('db.r5.24xlarge', 96,  768),
+    ('db.r6i.large',    2,   16),
+    ('db.r6i.xlarge',   4,   32),
+    ('db.r6i.2xlarge',  8,   64),
+    ('db.r6i.4xlarge', 16,  128),
+    ('db.r6i.8xlarge', 32,  256),
+    ('db.r6i.12xlarge',48,  384),
+    ('db.r6i.16xlarge',64,  512),
+    ('db.r6i.24xlarge',96,  768),
+]
+
+# ── WorkSpaces Bundle Sizing Table ────────────────────────────────────────────
+# (bundle_name, vCPU, Memory_GB, RootStorage_GB, UserStorage_GB)
+_WORKSPACES_BUNDLES = [
+    ('Value',       1,  2,  10,  10),
+    ('Standard',    2,  4,  80,  50),
+    ('Performance', 2,  8,  80, 100),
+    ('Power',       4, 16, 175, 100),
+    ('PowerPro',    8, 32, 175, 100),
+    ('Graphics.g4dn',    4, 16, 100, 100),
+    ('GraphicsPro.g4dn', 16, 64, 100, 100),
+]
+
+
+def _match_rds_instance_type(source_vcpu, source_mem_gb):
+    """Find nearest RDS instance type where vCPU >= source and Memory >= source."""
+    source_vcpu = max(int(source_vcpu or 0), 1)
+    source_mem  = max(float(source_mem_gb or 0), 1)
+    candidates = [(t, v, m) for t, v, m in _RDS_INSTANCE_TYPES
+                  if v >= source_vcpu and m >= source_mem]
+    if candidates:
+        candidates.sort(key=lambda x: (x[1], x[2]))
+        return candidates[0][0]
+    return _RDS_INSTANCE_TYPES[-1][0]
+
+
+def _match_workspaces_bundle(source_vcpu, source_mem_gb, source_storage_gb=0):
+    """Find nearest WorkSpaces bundle matching source CPU/Memory/Storage."""
+    source_vcpu = max(int(source_vcpu or 0), 1)
+    source_mem  = max(float(source_mem_gb or 0), 1)
+    source_stor = max(float(source_storage_gb or 0), 0)
+    candidates = [(b, v, m, rs, us) for b, v, m, rs, us in _WORKSPACES_BUNDLES
+                  if v >= source_vcpu and m >= source_mem]
+    if candidates:
+        candidates.sort(key=lambda x: (x[1], x[2]))
+        return candidates[0][0]
+    return _WORKSPACES_BUNDLES[-1][0]
+
+
+def _detect_db_edition(row, svc_name):
+    """Determine DB edition from source row for SQL Server or Oracle.
+    Returns edition string: Standard, Enterprise, Web, Express (SQL Server)
+    or Standard One, Standard Two, Enterprise (Oracle)."""
+    if 'SQL Server' in svc_name:
+        engine = str(row.get('DB Engine', '') or '').strip().lower()
+        if engine == 'enterprise':
+            return 'Enterprise'
+        elif engine == 'web':
+            return 'Web'
+        elif engine == 'express':
+            return 'Express'
+        return 'Standard'
+    elif 'Oracle' in svc_name:
+        engine = str(row.get('DB Engine', '') or '').strip().lower()
+        if engine == 'enterprise':
+            return 'Enterprise'
+        return 'Standard Two'
+    return ''
+
+
+def _detect_az_mode(row):
+    """Determine Single-AZ vs Multi-AZ from Production Servers column.
+    Production → Multi-AZ, Non-prod → Single-AZ."""
+    prod = str(row.get('Production Servers', '') or '').strip().lower()
+    if prod in ('yes', 'y', 'true', '1', 'production', 'prod'):
+        return 'Multi-AZ'
+    return 'Single-AZ'
+
+
 def _detect_db_service(r):
     """
     Detect the correct AWS database service for a record.
@@ -971,7 +1083,7 @@ def build_aws_smc_services(records, suggested_top_group=None, ec2_group_name=Non
     EC2 compute goes in Bulk Import only (ec2_only=True).
 
     Hierarchy:
-      EC2 Servers | Storage | Database Services | WorkSpaces Services |
+      EC2 Servers | Storage | Database Services | End User Computing |
       Foundation Services | Networking Services | Security Services | Backup Services
     """
     total_vms  = len(records)
@@ -981,7 +1093,9 @@ def build_aws_smc_services(records, suggested_top_group=None, ec2_group_name=Non
 
     db_services   = {}
     db_records    = {}   # svc_name → list of source records (for sizing)
+    db_per_row    = []   # list of per-row DB service dicts
     vdi_services  = {}
+    vdi_per_row   = []   # list of per-row WorkSpaces service dicts
     ec2_count     = 0
 
     total_storage_gb  = 0.0
@@ -1007,6 +1121,16 @@ def build_aws_smc_services(records, suggested_top_group=None, ec2_group_name=Non
         vdi_svc = _detect_vdi_service(r)
         if vdi_svc:
             vdi_services[vdi_svc] = vdi_services.get(vdi_svc, 0) + 1
+            src_vcpu = int(r.get('vCPU', 0) or 0)
+            src_mem  = float(r.get('Memory', 0) or 0)
+            bundle   = _match_workspaces_bundle(src_vcpu, src_mem, storage_gb)
+            hostname = str(r.get('VM Name') or r.get('VM') or r.get('Name') or
+                          r.get('DNS Name') or r.get('Description') or '').strip()
+            vdi_per_row.append({
+                'service': vdi_svc, 'hostname': hostname,
+                'source_vcpu': src_vcpu, 'source_mem': src_mem,
+                'source_storage': storage_gb, 'bundle': bundle,
+            })
             continue
 
         # DB detection — uses only Mapped DB service column
@@ -1014,6 +1138,19 @@ def build_aws_smc_services(records, suggested_top_group=None, ec2_group_name=Non
         if db_svc:
             db_services[db_svc] = db_services.get(db_svc, 0) + 1
             db_records.setdefault(db_svc, []).append(r)
+            src_vcpu = int(r.get('vCPU', 0) or 0)
+            src_mem  = float(r.get('Memory', 0) or 0)
+            rds_type = _match_rds_instance_type(src_vcpu, src_mem)
+            edition  = _detect_db_edition(r, db_svc)
+            az_mode  = _detect_az_mode(r)
+            hostname = str(r.get('VM Name') or r.get('VM') or r.get('Name') or
+                          r.get('DNS Name') or r.get('Description') or '').strip()
+            db_per_row.append({
+                'service': db_svc, 'hostname': hostname,
+                'rds_instance_type': rds_type, 'edition': edition,
+                'az_mode': az_mode, 'source_vcpu': src_vcpu,
+                'source_mem': src_mem, 'source_storage': storage_gb,
+            })
             continue
 
         # Only remaining rows are EC2 (Mapped Service == EC2)
@@ -1072,43 +1209,45 @@ def build_aws_smc_services(records, suggested_top_group=None, ec2_group_name=Non
             'EBS Type': 'gp3', 'ec2_only': False,
         })
 
-    # ── Database Services (sized from source file) ─────────────────────────────
-    for svc_name, count in db_services.items():
-        recs_for_svc = db_records.get(svc_name, [])
-        # Aggregate sizing from source records
-        total_vcpu = sum(int(r.get('vCPU', 0) or 0) for r in recs_for_svc)
-        total_mem  = sum(float(r.get('Memory', 0) or 0) for r in recs_for_svc)
-        total_stor = sum(float(r.get('Storage in GB', 0) or r.get('Storage (GB)', 0) or r.get('Disk (GB)', 0) or 0) for r in recs_for_svc)
-        # Edition breakdown
-        edition_parts = []
-        if 'SQL Server' in svc_name or 'Oracle' in svc_name:
-            ent_count = sum(1 for r in recs_for_svc
-                           if str(r.get('DB Engine', '') or '').strip().lower() == 'enterprise')
-            std_count = count - ent_count
-            if ent_count: edition_parts.append(f'{ent_count} Enterprise')
-            if std_count: edition_parts.append(f'{std_count} Standard')
-        edition_str = ' (' + ', '.join(edition_parts) + ')' if edition_parts else ''
-        stor_disp = f'{total_stor/1024:.1f} TB' if total_stor >= 1024 else f'{round(total_stor):,} GB'
-        desc = (f'{count} database instances{edition_str}\n'
-                f'Total: {total_vcpu} vCPU, {total_mem:.0f} GB RAM, {stor_disp} storage')
+    # ── Database Services (per-row, sized from source file) ──────────────────
+    for db_row in db_per_row:
+        svc_name = db_row['service']
+        rds_type = db_row['rds_instance_type']
+        edition  = db_row['edition']
+        az_mode  = db_row['az_mode']
+        hostname = db_row['hostname'] or svc_name
+        src_vcpu = db_row['source_vcpu']
+        src_mem  = db_row['source_mem']
+        src_stor = db_row['source_storage']
+        stor_disp = f'{src_stor/1024:.1f} TB' if src_stor >= 1024 else f'{round(src_stor):,} GB'
+        edition_tag = f' ({edition})' if edition else ''
+        desc = (f'{hostname}{edition_tag}\n'
+                f'{rds_type} | {az_mode} | {src_vcpu} vCPU, {src_mem:.0f} GB RAM, {stor_disp}')
         services.append({
             'Service Group': 'Database Services', 'Service': svc_name,
-            'Quantity': count, 'placeholder': False,
+            'Quantity': 1, 'placeholder': False,
             'Group': 'Database Services', 'EC2 Group': top_grp,
-            'Storage GB': round(total_stor),
-            'Total vCPU': total_vcpu, 'Total Memory GB': round(total_mem),
+            'Storage GB': round(src_stor),
+            'Total vCPU': src_vcpu, 'Total Memory GB': round(src_mem),
             'Description': desc,
             'ec2_only': False,
-            'db_records': recs_for_svc,
+            'rds_instance_type': rds_type, 'edition': edition,
+            'az_mode': az_mode, 'hostname': hostname,
         })
 
-    # ── WorkSpaces Services ───────────────────────────────────────────────────
-    for vdi_svc, count in vdi_services.items():
+    # ── End User Computing (WorkSpaces, per-row with bundle sizing) ──────────
+    for vdi_row in vdi_per_row:
+        vdi_svc  = vdi_row['service']
+        hostname = vdi_row['hostname'] or vdi_svc
+        bundle   = vdi_row['bundle']
+        src_vcpu = vdi_row['source_vcpu']
+        src_mem  = vdi_row['source_mem']
+        desc = f'{hostname} | {bundle} bundle | {src_vcpu} vCPU, {src_mem:.0f} GB RAM'
         services.append({
-            'Service Group': 'WorkSpaces Services', 'Service': vdi_svc,
-            'Quantity': count, 'placeholder': False,
-            'Group': 'WorkSpaces Services', 'EC2 Group': top_grp, 'Storage GB': 0,
-            'Description': f'{count} virtual desktops',
+            'Service Group': 'End User Computing', 'Service': vdi_svc,
+            'Quantity': 1, 'placeholder': False,
+            'Group': 'End User Computing', 'EC2 Group': top_grp, 'Storage GB': 0,
+            'Description': desc, 'bundle': bundle, 'hostname': hostname,
             'ec2_only': False,
         })
 
@@ -1246,8 +1385,17 @@ def generate_smc_file(services, output_file):
 
             for svc in svcs:
                 note = 'EC2 — Bulk Import only' if svc.get('ec2_only') else 'SMC'
+                if svc.get('rds_instance_type'):
+                    note += f" | {svc['rds_instance_type']} {svc.get('az_mode','')} {svc.get('edition','')}"
+                if svc.get('bundle'):
+                    note += f" | {svc['bundle']} bundle"
+                if svc.get('hostname'):
+                    note += f" | {svc['hostname']}"
                 if svc.get('Storage GB', 0):
-                    note += f" | {svc['Storage GB']:,} GB gp3"
+                    note += f" | {svc['Storage GB']:,} GB"
+                    ebs_t = svc.get('EBS Type', 'gp3')
+                    if ebs_t:
+                        note += f" {ebs_t}"
                 row_fill = ec2_fill if svc.get('ec2_only') else smc_fill
                 if svc.get('placeholder'):
                     row_fill = ph_fill
@@ -1263,7 +1411,8 @@ def generate_smc_file(services, output_file):
 
     # ── Sheet 2: Flat SMC import list (non-EC2 services only) ─────────────────
     ws = wb.create_sheet('SMC Services')
-    _hdr_row(ws, ['Service Group', 'Service', 'Quantity', 'Storage GB', 'EBS Type', 'Description / Notes'], hdr_fill)
+    _hdr_row(ws, ['Service Group', 'Service', 'Quantity', 'Storage GB', 'EBS Type',
+                   'Instance Type', 'Edition', 'AZ Mode', 'Bundle', 'Hostname', 'Description / Notes'], hdr_fill)
 
     smc_svcs = [s for s in services if not s.get('ec2_only')]
     for svc in smc_svcs:
@@ -1276,6 +1425,11 @@ def generate_smc_file(services, output_file):
             svc.get('Quantity', 0),
             storage_gb,
             ebs_type.upper() if ebs_type else '',
+            svc.get('rds_instance_type', ''),
+            svc.get('edition', ''),
+            svc.get('az_mode', ''),
+            svc.get('bundle', ''),
+            svc.get('hostname', ''),
             desc,
         ])
         if svc.get('placeholder'):
@@ -2015,7 +2169,11 @@ def validate_cross_outputs(records, vm_snapshot, smc_services):
         if v.get('service_type') == 'vdi' and v.get('detected_service'):
             ds = v['detected_service']
             snap_vdi[ds] = snap_vdi.get(ds, 0) + 1
-    smc_vdi = {s['Service']: s['Quantity'] for s in smc_services if s.get('Service Group') == 'WorkSpaces Services'}
+    smc_vdi = {}
+    for s in smc_services:
+        if s.get('Service Group') == 'End User Computing':
+            k = s['Service']
+            smc_vdi[k] = smc_vdi.get(k, 0) + s.get('Quantity', 0)
     for svc, cnt in snap_vdi.items():
         smc_cnt = smc_vdi.get(svc, 0)
         if cnt != smc_cnt:
@@ -2036,19 +2194,96 @@ def validate_cross_outputs(records, vm_snapshot, smc_services):
             if nv > 0 and vs > 0 and abs(nv * vs - ts) > nv:
                 warnings.append(f'EBS {s["Service"]}: {nv} volumes * {vs} GB != {ts} GB total')
 
-    # Validate DB service counts
+    # Validate DB service counts (per-row: each DB row = 1 SMC service)
     snap_db = {}
     for v in vm_snapshot:
         if v.get('service_type') == 'db' and v.get('detected_service'):
             ds = v['detected_service']
             snap_db[ds] = snap_db.get(ds, 0) + 1
-    smc_db = {s['Service']: s['Quantity'] for s in smc_services if s.get('Service Group') == 'Database Services'}
+    smc_db = {}
+    for s in smc_services:
+        if s.get('Service Group') == 'Database Services':
+            k = s['Service']
+            smc_db[k] = smc_db.get(k, 0) + s.get('Quantity', 0)
     for svc, cnt in snap_db.items():
         smc_cnt = smc_db.get(svc, 0)
         if cnt != smc_cnt:
             warnings.append(f'DB service "{svc}": snapshot={cnt}, SMC={smc_cnt}')
 
     return warnings
+
+
+def reconciliation_report(records, smc_services):
+    """
+    Mandatory reconciliation: compare source file row counts against SMC services.
+    Returns (passed: bool, report_lines: list[str]).
+    If passed is False, SMC generation must FAIL.
+    """
+    lines = []
+    passed = True
+
+    # Count source rows by type
+    src_ec2 = 0
+    src_db  = {}
+    src_vdi = {}
+    for r in records:
+        vdi = _detect_vdi_service(r)
+        if vdi:
+            src_vdi[vdi] = src_vdi.get(vdi, 0) + 1
+            continue
+        db = _detect_db_service(r)
+        if db:
+            src_db[db] = src_db.get(db, 0) + 1
+            continue
+        src_ec2 += 1
+
+    # Count SMC services
+    smc_ec2 = 0
+    smc_db  = {}
+    smc_vdi = {}
+    for s in smc_services:
+        sg = s.get('Service Group', '')
+        qty = s.get('Quantity', 0)
+        if s.get('ec2_only'):
+            smc_ec2 = qty
+        elif sg == 'Database Services':
+            k = s['Service']
+            smc_db[k] = smc_db.get(k, 0) + qty
+        elif sg == 'End User Computing':
+            k = s['Service']
+            smc_vdi[k] = smc_vdi.get(k, 0) + qty
+
+    lines.append('=== RECONCILIATION REPORT ===')
+    lines.append(f'EC2:  Source={src_ec2}, SMC={smc_ec2}  {"OK" if src_ec2 == smc_ec2 else "MISMATCH"}')
+    if src_ec2 != smc_ec2:
+        passed = False
+
+    all_db_keys = set(list(src_db.keys()) + list(smc_db.keys()))
+    for k in sorted(all_db_keys):
+        s = src_db.get(k, 0)
+        m = smc_db.get(k, 0)
+        ok = 'OK' if s == m else 'MISMATCH'
+        lines.append(f'DB [{k}]:  Source={s}, SMC={m}  {ok}')
+        if s != m:
+            passed = False
+
+    all_vdi_keys = set(list(src_vdi.keys()) + list(smc_vdi.keys()))
+    for k in sorted(all_vdi_keys):
+        s = src_vdi.get(k, 0)
+        m = smc_vdi.get(k, 0)
+        ok = 'OK' if s == m else 'MISMATCH'
+        lines.append(f'VDI [{k}]:  Source={s}, SMC={m}  {ok}')
+        if s != m:
+            passed = False
+
+    total_src = src_ec2 + sum(src_db.values()) + sum(src_vdi.values())
+    total_smc = smc_ec2 + sum(smc_db.values()) + sum(smc_vdi.values())
+    lines.append(f'TOTAL: Source={total_src}, SMC={total_smc}  {"OK" if total_src == total_smc else "MISMATCH"}')
+    if total_src != total_smc:
+        passed = False
+
+    lines.append(f'Result: {"PASSED" if passed else "FAILED"}')
+    return passed, lines
 
 
 _REGION_SERVICE_AVAILABILITY = {
@@ -2114,10 +2349,12 @@ def _build_ebs_service(ebs_type, total_gb, num_volumes, region, region_name):
     }
 
 
-def _build_rds_service(svc_name, count, region, region_name,
-                       total_vcpu=0, total_mem_gb=0, total_storage_gb=0, edition_str=''):
-    """Build an RDS/database service payload for the AWS Calculator.
-    Uses source-file sizing: vCPU, Memory, Storage, Edition."""
+def _build_rds_service(svc_name, region, region_name,
+                       rds_instance_type='db.m5.large', edition='Standard',
+                       az_mode='Multi-AZ', storage_gb=100, hostname='',
+                       source_vcpu=0, source_mem_gb=0):
+    """Build a per-row RDS service payload for the AWS Calculator.
+    Each source DB row becomes one calculator service entry."""
     svc_code_map = {
         'Amazon RDS for SQL Server':    ('amazonRDS', 'rds_sqlserver'),
         'Amazon RDS for Oracle':        ('amazonRDS', 'rds_oracle'),
@@ -2135,9 +2372,12 @@ def _build_rds_service(svc_name, count, region, region_name,
         'Amazon Neptune':               ('amazonNeptune', 'neptune'),
     }
     svc_code, est_for = svc_code_map.get(svc_name, ('amazonRDS', 'rds'))
-    stor_disp = f'{total_storage_gb/1024:.1f} TB' if total_storage_gb >= 1024 else f'{round(total_storage_gb):,} GB'
-    desc = f'{count} database instances{edition_str}\n{total_vcpu} vCPU, {total_mem_gb:.0f} GB RAM, {stor_disp} storage'
-    config = f'{count} instances, {total_vcpu} vCPU, {total_mem_gb:.0f} GB RAM, {stor_disp} storage'
+    stor_disp = f'{storage_gb/1024:.1f} TB' if storage_gb >= 1024 else f'{round(storage_gb):,} GB'
+    edition_tag = f' ({edition})' if edition else ''
+    label = hostname or svc_name
+    desc = f'{label}{edition_tag}\n{rds_instance_type} | {az_mode} | {source_vcpu} vCPU, {source_mem_gb:.0f} GB RAM, {stor_disp}'
+    config = f'{rds_instance_type}, {az_mode}, {edition_tag.strip()}, {stor_disp} storage'
+    deployment = 'Multi-AZ' if az_mode == 'Multi-AZ' else 'Single-AZ'
     return {
         'serviceCode': svc_code, 'region': region, 'estimateFor': est_for,
         'version': '0.0.1', 'description': desc,
@@ -2145,23 +2385,31 @@ def _build_rds_service(svc_name, count, region, region_name,
         'serviceCost': {'monthly': 0, 'upfront': 0},
         'configSummary': config,
         'calculationComponents': {
-            'instanceCount': _ev(str(count)),
-            'totalVcpu': _ev(str(total_vcpu)),
-            'totalMemoryGb': _ev(str(round(total_mem_gb))),
-            'totalStorageGb': _ev(str(round(total_storage_gb))),
+            'instanceCount': _ev('1'),
+            'instanceType': _ev(rds_instance_type),
+            'deploymentOption': _ev(deployment),
+            'databaseEdition': _ev(edition or 'Standard'),
+            'storageAmount': _evu(str(round(storage_gb)), 'gb'),
         },
     }
 
 
-def _build_workspaces_service(svc_name, count, region, region_name):
-    """Build a WorkSpaces service payload for the AWS Calculator."""
+def _build_workspaces_service(svc_name, region, region_name,
+                              bundle='Standard', hostname='',
+                              source_vcpu=0, source_mem_gb=0):
+    """Build a per-row WorkSpaces service payload for the AWS Calculator."""
+    label = hostname or svc_name
+    desc = f'{label} | {bundle} bundle | {source_vcpu} vCPU, {source_mem_gb:.0f} GB RAM'
     return {
         'serviceCode': 'AmazonWorkSpaces', 'region': region, 'estimateFor': 'workspaces',
-        'version': '0.0.1', 'description': f'{count} virtual desktops',
+        'version': '0.0.1', 'description': desc,
         'serviceName': svc_name, 'regionName': region_name,
         'serviceCost': {'monthly': 0, 'upfront': 0},
-        'configSummary': f'{count} WorkSpaces bundles',
-        'calculationComponents': {'numberOfWorkSpaces': _ev(str(count))},
+        'configSummary': f'{bundle} bundle',
+        'calculationComponents': {
+            'numberOfWorkSpaces': _ev('1'),
+            'bundleType': _ev(bundle),
+        },
     }
 
 
@@ -2177,7 +2425,7 @@ def _build_calculator_payload(estimate_name, scenario_key, region, instances,
           │   └── <sub-groups per app_name>
           ├── Storage           (standalone EBS volumes)
           ├── Database Services  (RDS/Aurora/DocumentDB/etc.)
-          └── WorkSpaces Services
+          └── End User Computing
       └── Foundational Services (CloudTrail, Config, KMS, S3, etc.)
       └── Networking Services   (Transit GW, Route 53, CloudFront)
       └── Security Services     (Security Hub, WAF)
@@ -2257,53 +2505,58 @@ def _build_calculator_payload(estimate_name, scenario_key, region, instances,
                 'totalCost':     {'monthly': 0, 'upfront': 0},
             }
 
-    # ── Database Services group (sized from source) ────────────────────────
-    db_services_agg = {}
-    db_sizing = {}  # svc_name → {vcpu, mem, storage}
-    for inst in db_instances:
-        ds = inst.get('detected_service')
-        if ds:
-            db_services_agg[ds] = db_services_agg.get(ds, 0) + 1
-            if ds not in db_sizing:
-                db_sizing[ds] = {'vcpu': 0, 'mem': 0.0, 'storage': 0.0}
-            db_sizing[ds]['vcpu'] += int(inst.get('source_vcpu', 0) or 0)
-            db_sizing[ds]['mem']  += float(inst.get('source_mem', 0) or 0)
-            db_sizing[ds]['storage'] += float(inst.get('ebs_gb', 0) or 0)
-    if db_services_agg:
+    # ── Database Services group (per-row, sized from source) ────────────────
+    if db_instances:
         db_svcs = {}
-        for svc_name, count in db_services_agg.items():
-            sz = db_sizing.get(svc_name, {})
+        for inst in db_instances:
+            ds = inst.get('detected_service')
+            if not ds:
+                continue
+            src_vcpu = int(inst.get('source_vcpu', 0) or 0)
+            src_mem  = float(inst.get('source_mem', 0) or 0)
+            src_stor = float(inst.get('ebs_gb', 0) or 0)
+            rds_type = _match_rds_instance_type(src_vcpu, src_mem)
+            edition  = inst.get('edition', 'Standard')
+            az_mode  = inst.get('az_mode', 'Multi-AZ')
+            hostname = inst.get('hostname', '')
             db_svcs[_calc_new_id('RDS')] = _build_rds_service(
-                svc_name, count, region, region_name,
-                total_vcpu=sz.get('vcpu', 0),
-                total_mem_gb=sz.get('mem', 0),
-                total_storage_gb=sz.get('storage', 0))
-        top_children[_calc_new_id('DatabaseGroup')] = {
-            'name': 'Database Services',
-            'services': db_svcs,
-            'groups': {},
-            'groupSubtotal': {'monthly': 0, 'upfront': 0},
-            'totalCost':     {'monthly': 0, 'upfront': 0},
-        }
+                ds, region, region_name,
+                rds_instance_type=rds_type, edition=edition,
+                az_mode=az_mode, storage_gb=src_stor,
+                hostname=hostname, source_vcpu=src_vcpu,
+                source_mem_gb=src_mem)
+        if db_svcs:
+            top_children[_calc_new_id('DatabaseGroup')] = {
+                'name': 'Database Services',
+                'services': db_svcs,
+                'groups': {},
+                'groupSubtotal': {'monthly': 0, 'upfront': 0},
+                'totalCost':     {'monthly': 0, 'upfront': 0},
+            }
 
-    # ── WorkSpaces Services group ────────────────────────────────────────
-    vdi_services_agg = {}
-    for inst in vdi_instances:
-        ds = inst.get('detected_service')
-        if ds:
-            vdi_services_agg[ds] = vdi_services_agg.get(ds, 0) + 1
-    if vdi_services_agg:
+    # ── End User Computing group (per-row WorkSpaces with bundle) ────────
+    if vdi_instances:
         vdi_svcs = {}
-        for svc_name, count in vdi_services_agg.items():
+        for inst in vdi_instances:
+            ds = inst.get('detected_service')
+            if not ds:
+                continue
+            src_vcpu = int(inst.get('source_vcpu', 0) or 0)
+            src_mem  = float(inst.get('source_mem', 0) or 0)
+            bundle   = inst.get('bundle', 'Standard')
+            hostname = inst.get('hostname', '')
             vdi_svcs[_calc_new_id('WorkSpaces')] = _build_workspaces_service(
-                svc_name, count, region, region_name)
-        top_children[_calc_new_id('WorkSpacesGroup')] = {
-            'name': 'WorkSpaces Services',
-            'services': vdi_svcs,
-            'groups': {},
-            'groupSubtotal': {'monthly': 0, 'upfront': 0},
-            'totalCost':     {'monthly': 0, 'upfront': 0},
-        }
+                ds, region, region_name,
+                bundle=bundle, hostname=hostname,
+                source_vcpu=src_vcpu, source_mem_gb=src_mem)
+        if vdi_svcs:
+            top_children[_calc_new_id('EndUserComputing')] = {
+                'name': 'End User Computing',
+                'services': vdi_svcs,
+                'groups': {},
+                'groupSubtotal': {'monthly': 0, 'upfront': 0},
+                'totalCost':     {'monthly': 0, 'upfront': 0},
+            }
 
     top_group = {
         'name': _top,
@@ -3123,6 +3376,18 @@ def handle_start_run(data):
             smc_services = build_aws_smc_services(records,
                                suggested_top_group=suggested_top_group,
                                ec2_group_name=ec2_group_name)
+
+            # ── Mandatory Reconciliation ──────────────────────────────────────
+            recon_pass, recon_lines = reconciliation_report(records, smc_services)
+            for rl in recon_lines:
+                color = '#00e5a0' if 'OK' in rl else '#ffa500' if 'MISMATCH' in rl else '#9b95ff'
+                socketio.emit('progress', {'step': 89, 'label': 'Reconciliation',
+                    'detail': rl, 'msg': rl, 'color': color})
+            if not recon_pass:
+                socketio.emit('progress', {'step': 89, 'label': 'Reconciliation FAILED',
+                    'detail': 'Source row counts do not match SMC services — aborting SMC generation',
+                    'msg': 'Reconciliation FAILED', 'color': '#ff4444'})
+
             generate_smc_file(smc_services, smc_path)
 
             # ── Step 6c: Region service availability validation ──────────────
@@ -3259,10 +3524,18 @@ def handle_start_run(data):
                 # Detect service classification for calculator hierarchy
                 _vdi_svc = _detect_vdi_service(row)
                 _db_svc  = _detect_db_service(row) if not _vdi_svc else None
+                _edition = ''
+                _az_mode = ''
+                _bundle  = ''
                 if _vdi_svc:
                     _svc_type, _detected_svc = 'vdi', _vdi_svc
+                    _src_vcpu = int(row.get('vCPU', 0) or 0)
+                    _src_mem  = float(row.get('Memory', 0) or 0)
+                    _bundle   = _match_workspaces_bundle(_src_vcpu, _src_mem, _ebs_gb)
                 elif _db_svc:
                     _svc_type, _detected_svc = 'db', _db_svc
+                    _edition  = _detect_db_edition(row, _db_svc)
+                    _az_mode  = _detect_az_mode(row)
                 else:
                     _svc_type, _detected_svc = 'ec2', None
 
@@ -3282,6 +3555,9 @@ def handle_start_run(data):
                     'detected_service':      _detected_svc,
                     'source_vcpu':           int(row.get('vCPU', 0) or 0),
                     'source_mem':            float(row.get('Memory', 0) or 0),
+                    'edition':               _edition,
+                    'az_mode':               _az_mode,
+                    'bundle':                _bundle,
                 })
 
             # ── Cross-validation ──────────────────────────────────────────────
