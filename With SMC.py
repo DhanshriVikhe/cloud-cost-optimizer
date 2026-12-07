@@ -770,7 +770,17 @@ def generate_bulk_import(records, aws_insts, aws_region, purchase_key, out_path,
     #   My Estimates
     #   └── ABC Corp Rehost ARR 3 Year
     #        └── 102 EC2 Servers
-    ec2_count          = sum(1 for inst in aws_insts if inst)
+    # Count only rows that are EC2 (not DB, not VDI) for the group name
+    ec2_count = 0
+    for i, inst in enumerate(aws_insts):
+        if not inst:
+            continue
+        rec = records[i] if i < len(records) else {}
+        if _detect_vdi_service(rec):
+            continue
+        if _detect_db_service(rec):
+            continue
+        ec2_count += 1
     ec2_group_name     = sanitize_group_name(f"{ec2_count} EC2 Servers")
     lease_label        = lease_term_label(purchase_key)
     po_label           = purchase_option_label(purchase_key)
@@ -787,6 +797,12 @@ def generate_bulk_import(records, aws_insts, aws_region, purchase_key, out_path,
     for i, rec in enumerate(records):
         inst = aws_insts[i] if i < len(aws_insts) else None
         if not inst:
+            continue
+
+        # Bulk Import is EC2 compute ONLY — skip DB and VDI rows
+        if _detect_vdi_service(rec):
+            continue
+        if _detect_db_service(rec):
             continue
 
         # Group: read directly from the input file's "Group" column
@@ -863,11 +879,9 @@ def generate_bulk_import(records, aws_insts, aws_region, purchase_key, out_path,
 
 def _detect_db_service(r):
     """
-    Detect the correct AWS database service for a record using the priority chain:
-      1. Mapped DB service column (explicit mapping)
-      2. DB Type column
-      3. DB Engine column + Server Type
-      4. Pre Installed S/W column
+    Detect the correct AWS database service for a record.
+    Uses ONLY the Mapped DB service column — the authoritative source.
+    Do NOT infer services from DB Type, DB Engine, or Pre Installed S/W.
     Returns canonical AWS service name or None if no DB service detected.
     """
     _DB_LABEL = {
@@ -893,61 +907,19 @@ def _detect_db_service(r):
         'neptune':                'Amazon Neptune',
         'timestream':             'Amazon Timestream',
     }
-    _DB_TYPE_MAP = {
-        'sql server':   'Amazon RDS for SQL Server',
-        'oracle':       'Amazon RDS for Oracle',
-        'mysql':        'Amazon RDS for MySQL',
-        'postgresql':   'Amazon RDS for PostgreSQL',
-        'postgres':     'Amazon RDS for PostgreSQL',
-        'mariadb':      'Amazon RDS for MariaDB',
-        'mongodb':      'Amazon DocumentDB',
-        'redis':        'Amazon ElastiCache',
-        'cassandra':    'Amazon Keyspaces',
-        'dynamodb':     'Amazon DynamoDB',
-        'redshift':     'Amazon Redshift',
-        'opensearch':   'Amazon OpenSearch Service',
-        'elasticsearch': 'Amazon OpenSearch Service',
-        'neptune':      'Amazon Neptune',
-        'timestream':   'Amazon Timestream',
-    }
 
-    # 1. Mapped DB service column
     mapped_raw = str(r.get('Mapped DB service', '') or '').strip()
     mapped_key = mapped_raw.lower()
-    if mapped_raw and mapped_key not in ('ec2', 'na', 'nan', 'none', '', 'workspaces', 'workspace'):
-        canonical = _DB_LABEL.get(mapped_key)
-        if not canonical:
-            canonical = next(
-                (v for k, v in _DB_LABEL.items() if k in mapped_key or mapped_key in k),
-                None
-            )
-        if canonical:
-            return canonical
+    if not mapped_raw or mapped_key in ('ec2', 'na', 'nan', 'none', '', 'workspaces', 'workspace'):
+        return None
 
-    # 2. DB Type column (e.g. "SQL Server", "PostgreSQL", "MongoDB", "MongoDB/MySQL")
-    db_type = str(r.get('DB Type', '') or '').strip().lower()
-    if db_type and db_type not in ('na', 'nan', 'none', '', 'workspace'):
-        for sub_type in db_type.split('/'):
-            sub_type = sub_type.strip()
-            for key, svc in _DB_TYPE_MAP.items():
-                if key in sub_type or sub_type in key:
-                    return svc
-
-    # 3. DB Engine + Server Type (e.g. DB Server with SQL pre-installed)
-    db_engine = str(r.get('DB Engine', '') or '').strip().lower()
-    server_type = str(r.get('Type', '') or '').strip().lower()
-    if db_engine not in ('na', 'nan', 'none', '') and 'db' in server_type:
-        sw = str(r.get('Pre Installed S/W', '') or '').strip().lower()
-        if 'sql' in sw:
-            return 'Amazon RDS for SQL Server'
-
-    # 4. Pre Installed S/W alone (fallback for DB servers)
-    if 'db' in server_type:
-        sw = str(r.get('Pre Installed S/W', 'NA') or 'NA').strip().lower()
-        if 'sql ent' in sw or 'sql enterprise' in sw or 'sql std' in sw or 'sql standard' in sw or 'sql' in sw:
-            return 'Amazon RDS for SQL Server'
-
-    return None
+    canonical = _DB_LABEL.get(mapped_key)
+    if not canonical:
+        canonical = next(
+            (v for k, v in _DB_LABEL.items() if k in mapped_key or mapped_key in k),
+            None
+        )
+    return canonical
 
 
 def _detect_vdi_service(r):
@@ -1006,9 +978,9 @@ def build_aws_smc_services(records, suggested_top_group=None, ec2_group_name=Non
     prod_count = sum(1 for r in records if str(r.get('Production Servers', '')).strip().lower() == 'yes')
 
     top_grp = suggested_top_group or 'Rehost'
-    ec2_grp = ec2_group_name or f'{total_vms} EC2 Servers'
 
     db_services   = {}
+    db_records    = {}   # svc_name → list of source records (for sizing)
     vdi_services  = {}
     ec2_count     = 0
 
@@ -1016,7 +988,7 @@ def build_aws_smc_services(records, suggested_top_group=None, ec2_group_name=Non
     ebs_by_type = {}
 
     for r in records:
-        # Storage accumulation
+        # Storage accumulation — all rows contribute to standalone EBS
         raw_storage = r.get('Storage in GB') or r.get('Storage (GB)') or r.get('Disk (GB)') or 0
         try:
             storage_gb = float(raw_storage or 0)
@@ -1031,46 +1003,60 @@ def build_aws_smc_services(records, suggested_top_group=None, ec2_group_name=Non
         ebs_by_type[ebs_key]['gb'] += storage_gb
         ebs_by_type[ebs_key]['count'] += 1
 
-        # VDI detection (must come before DB — VDI rows skip DB detection)
+        # VDI detection (must come before DB — VDI rows skip DB/EC2 detection)
         vdi_svc = _detect_vdi_service(r)
         if vdi_svc:
             vdi_services[vdi_svc] = vdi_services.get(vdi_svc, 0) + 1
             continue
 
-        # DB detection
+        # DB detection — uses only Mapped DB service column
         db_svc = _detect_db_service(r)
         if db_svc:
             db_services[db_svc] = db_services.get(db_svc, 0) + 1
+            db_records.setdefault(db_svc, []).append(r)
+            continue
 
+        # Only remaining rows are EC2 (Mapped Service == EC2)
         ec2_count += 1
+
+    # EC2 group name uses actual EC2 count, not total rows
+    ec2_grp = ec2_group_name or f'{ec2_count} EC2 Servers'
 
     services = []
 
     # ── EC2 Servers (Bulk Import only) ────────────────────────────────────────
     services.append({
         'Service Group': 'Compute', 'Service': 'Amazon EC2',
-        'Quantity': total_vms, 'placeholder': False,
+        'Quantity': ec2_count, 'placeholder': False,
         'Group': ec2_grp, 'EC2 Group': top_grp, 'Storage GB': 0,
-        'Description': f'{total_vms} EC2 Servers — via Bulk Import',
+        'Description': f'{ec2_count} EC2 Servers — via Bulk Import',
         'ec2_only': True,
     })
 
     # ── Storage (standalone EBS, NOT attached to EC2) ─────────────────────────
+    # Volume-based modeling: Number of Volumes = Number of Servers,
+    # Volume Size = Total Storage / Number of Volumes
     for ebs_type_key, info in sorted(ebs_by_type.items()):
         type_gb = info['gb']
-        vm_count_for_type = info['count']
+        num_volumes = info['count']
         if type_gb <= 0:
             continue
         type_gb_rounded = round(type_gb)
-        storage_disp = f'{type_gb_rounded / 1024:.1f} TB' if type_gb_rounded >= 1024 else f'{type_gb_rounded:,} GB'
+        vol_size_gb = round(type_gb / num_volumes) if num_volumes > 0 else 0
+        if type_gb_rounded >= 1024:
+            storage_disp = f'{type_gb_rounded / 1024:.3f} TB'
+        else:
+            storage_disp = f'{type_gb_rounded:,} GB'
         ebs_label = ebs_type_key.upper()
-        description = f'{vm_count_for_type} Servers = {storage_disp}\n{ebs_label}\nSnapshots: No'
+        description = f'{num_volumes} Servers = {storage_disp}\n{ebs_label}\nSnapshots: No'
         services.append({
             'Service Group': 'Storage',
             'Service': f'Amazon EBS ({ebs_label})',
-            'Quantity': vm_count_for_type, 'placeholder': False,
+            'Quantity': num_volumes, 'placeholder': False,
             'Group': 'Storage', 'EC2 Group': top_grp,
             'Storage GB': type_gb_rounded,
+            'Volume Size GB': vol_size_gb,
+            'Num Volumes': num_volumes,
             'Description': description,
             'EBS Type': ebs_type_key,
             'ec2_only': False,
@@ -1081,28 +1067,39 @@ def build_aws_smc_services(records, suggested_top_group=None, ec2_group_name=Non
             'Service Group': 'Storage', 'Service': 'Amazon EBS (GP3)',
             'Quantity': total_vms, 'placeholder': True,
             'Group': 'Storage', 'EC2 Group': top_grp, 'Storage GB': 0,
+            'Volume Size GB': 0, 'Num Volumes': 0,
             'Description': f'{total_vms} Servers = TBD GB\nGP3\nSnapshots: No',
             'EBS Type': 'gp3', 'ec2_only': False,
         })
 
-    # ── Database Services ─────────────────────────────────────────────────────
+    # ── Database Services (sized from source file) ─────────────────────────────
     for svc_name, count in db_services.items():
-        db_engine_detail = ''
-        if 'SQL Server' in svc_name:
-            ent_count = sum(1 for r in records
-                           if _detect_db_service(r) == svc_name
-                           and str(r.get('DB Engine', '') or '').strip().lower() == 'enterprise')
+        recs_for_svc = db_records.get(svc_name, [])
+        # Aggregate sizing from source records
+        total_vcpu = sum(int(r.get('vCPU', 0) or 0) for r in recs_for_svc)
+        total_mem  = sum(float(r.get('Memory', 0) or 0) for r in recs_for_svc)
+        total_stor = sum(float(r.get('Storage in GB', 0) or r.get('Storage (GB)', 0) or r.get('Disk (GB)', 0) or 0) for r in recs_for_svc)
+        # Edition breakdown
+        edition_parts = []
+        if 'SQL Server' in svc_name or 'Oracle' in svc_name:
+            ent_count = sum(1 for r in recs_for_svc
+                           if str(r.get('DB Engine', '') or '').strip().lower() == 'enterprise')
             std_count = count - ent_count
-            parts = []
-            if ent_count: parts.append(f'{ent_count} Enterprise')
-            if std_count: parts.append(f'{std_count} Standard')
-            db_engine_detail = ' (' + ', '.join(parts) + ')' if parts else ''
+            if ent_count: edition_parts.append(f'{ent_count} Enterprise')
+            if std_count: edition_parts.append(f'{std_count} Standard')
+        edition_str = ' (' + ', '.join(edition_parts) + ')' if edition_parts else ''
+        stor_disp = f'{total_stor/1024:.1f} TB' if total_stor >= 1024 else f'{round(total_stor):,} GB'
+        desc = (f'{count} database instances{edition_str}\n'
+                f'Total: {total_vcpu} vCPU, {total_mem:.0f} GB RAM, {stor_disp} storage')
         services.append({
             'Service Group': 'Database Services', 'Service': svc_name,
             'Quantity': count, 'placeholder': False,
-            'Group': 'Database Services', 'EC2 Group': top_grp, 'Storage GB': 0,
-            'Description': f'{count} database instances{db_engine_detail}',
+            'Group': 'Database Services', 'EC2 Group': top_grp,
+            'Storage GB': round(total_stor),
+            'Total vCPU': total_vcpu, 'Total Memory GB': round(total_mem),
+            'Description': desc,
             'ec2_only': False,
+            'db_records': recs_for_svc,
         })
 
     # ── WorkSpaces Services ───────────────────────────────────────────────────
@@ -1170,7 +1167,7 @@ def build_aws_smc_services(records, suggested_top_group=None, ec2_group_name=Non
 
     # ── Backup Services ───────────────────────────────────────────────────────
     backup_items = [
-        ('AWS Backup', total_vms, f'{total_vms} EC2 instances backed up'),
+        ('AWS Backup', ec2_count, f'{ec2_count} EC2 instances backed up'),
     ]
     for ebs_type_key, info in ebs_by_type.items():
         if info['gb'] > 0:
@@ -2004,18 +2001,40 @@ def validate_cross_outputs(records, vm_snapshot, smc_services):
     if total_snap != total_input:
         warnings.append(f'VM count mismatch: input={total_input}, snapshot={total_snap}')
 
-    # Validate EC2 count in SMC matches non-DB/non-VDI count
+    # Validate EC2 count in SMC matches snapshot EC2 count
+    snap_ec2 = sum(1 for v in vm_snapshot if v.get('service_type', 'ec2') == 'ec2')
     ec2_smc = next((s for s in smc_services if s.get('Service') == 'Amazon EC2'), None)
     if ec2_smc:
         smc_qty = ec2_smc.get('Quantity', 0)
-        if smc_qty != total_input:
-            warnings.append(f'SMC EC2 quantity ({smc_qty}) != input rows ({total_input})')
+        if smc_qty != snap_ec2:
+            warnings.append(f'SMC EC2 quantity ({smc_qty}) != snapshot EC2 count ({snap_ec2})')
+
+    # Validate every discovered service exists in both SMC and snapshot
+    snap_vdi = {}
+    for v in vm_snapshot:
+        if v.get('service_type') == 'vdi' and v.get('detected_service'):
+            ds = v['detected_service']
+            snap_vdi[ds] = snap_vdi.get(ds, 0) + 1
+    smc_vdi = {s['Service']: s['Quantity'] for s in smc_services if s.get('Service Group') == 'WorkSpaces Services'}
+    for svc, cnt in snap_vdi.items():
+        smc_cnt = smc_vdi.get(svc, 0)
+        if cnt != smc_cnt:
+            warnings.append(f'WorkSpaces "{svc}": snapshot={cnt}, SMC={smc_cnt}')
 
     # Validate storage totals
     snap_storage = sum(int(v.get('ebs_gb', 0) or 0) for v in vm_snapshot)
     smc_storage  = sum(s.get('Storage GB', 0) for s in smc_services if s.get('Service Group') == 'Storage')
     if snap_storage > 0 and smc_storage > 0 and abs(snap_storage - smc_storage) > 10:
         warnings.append(f'Storage mismatch: snapshot={snap_storage}GB, SMC={smc_storage}GB')
+
+    # Validate EBS volume-based math: Num Volumes * Volume Size == Total Storage
+    for s in smc_services:
+        if s.get('Service Group') == 'Storage' and not s.get('placeholder'):
+            nv = s.get('Num Volumes', 0)
+            vs = s.get('Volume Size GB', 0)
+            ts = s.get('Storage GB', 0)
+            if nv > 0 and vs > 0 and abs(nv * vs - ts) > nv:
+                warnings.append(f'EBS {s["Service"]}: {nv} volumes * {vs} GB != {ts} GB total')
 
     # Validate DB service counts
     snap_db = {}
@@ -2056,37 +2075,49 @@ def validate_region_services(region, smc_services):
     return warnings
 
 
-def _build_ebs_service(ebs_type, total_gb, count, region, region_name):
-    """Build a standalone EBS storage service payload for the AWS Calculator."""
+def _build_ebs_service(ebs_type, total_gb, num_volumes, region, region_name):
+    """Build a standalone EBS storage service payload for the AWS Calculator.
+    Uses volume-based modeling: Number of Volumes, Volume Size per volume."""
     type_labels = {
-        'gp3': ('General Purpose SSD (gp3)', 'ebs_gp3'),
-        'gp2': ('General Purpose SSD (gp2)', 'ebs_gp2'),
-        'io2': ('Provisioned IOPS SSD (io2)', 'ebs_io2'),
-        'io1': ('Provisioned IOPS SSD (io1)', 'ebs_io1'),
-        'st1': ('Throughput Optimized HDD (st1)', 'ebs_st1'),
-        'sc1': ('Cold HDD (sc1)', 'ebs_sc1'),
+        'gp3': ('General Purpose SSD (gp3)', 'ebs_gp3', 'General Purpose'),
+        'gp2': ('General Purpose SSD (gp2)', 'ebs_gp2', 'General Purpose'),
+        'io2': ('Provisioned IOPS SSD (io2)', 'ebs_io2', 'Provisioned IOPS'),
+        'io1': ('Provisioned IOPS SSD (io1)', 'ebs_io1', 'Provisioned IOPS'),
+        'st1': ('Throughput Optimized HDD (st1)', 'ebs_st1', 'Throughput Optimized HDD'),
+        'sc1': ('Cold HDD (sc1)', 'ebs_sc1', 'Cold HDD'),
     }
-    label, est_for = type_labels.get(ebs_type, ('General Purpose SSD (gp3)', 'ebs_gp3'))
+    label, est_for, workload_type = type_labels.get(ebs_type,
+        ('General Purpose SSD (gp3)', 'ebs_gp3', 'General Purpose'))
+    vol_size_gb = round(total_gb / num_volumes) if num_volumes > 0 else total_gb
+    if total_gb >= 1024:
+        stor_disp = f'{total_gb / 1024:.3f} TB'
+    else:
+        stor_disp = f'{total_gb:,} GB'
     calc_components = {
-        'storageAmount': _evu(str(total_gb), 'gb|month'),
+        'numberOfVolumes': _ev(str(num_volumes)),
+        'storageAmount': _evu(str(vol_size_gb), 'gb|month'),
         'snapshotAmount': _evu('0', 'gb|month'),
     }
     if ebs_type in ('io1', 'io2'):
         calc_components['iopsAmount'] = _ev('3000')
     if ebs_type == 'gp3':
+        calc_components['iopsAmount'] = _ev('3000')
         calc_components['throughputAmount'] = _evu('125', 'mibps')
     return {
         'serviceCode': 'AmazonEBS', 'region': region, 'estimateFor': est_for,
-        'version': '0.0.30', 'description': f'{count} volumes, {total_gb:,} GB {label}',
+        'version': '0.0.30',
+        'description': f'{num_volumes} Servers = {stor_disp}\n{ebs_type.upper()}\nSnapshots: No',
         'serviceName': f'Amazon EBS - {label}', 'regionName': region_name,
         'serviceCost': {'monthly': 0, 'upfront': 0},
-        'configSummary': f'Storage amount ({total_gb} GB), Volume type ({ebs_type})',
+        'configSummary': f'Number of Volumes ({num_volumes}), Volume Size ({vol_size_gb} GB), Workload Type ({workload_type})',
         'calculationComponents': calc_components,
     }
 
 
-def _build_rds_service(svc_name, count, region, region_name):
-    """Build an RDS/database service payload for the AWS Calculator."""
+def _build_rds_service(svc_name, count, region, region_name,
+                       total_vcpu=0, total_mem_gb=0, total_storage_gb=0, edition_str=''):
+    """Build an RDS/database service payload for the AWS Calculator.
+    Uses source-file sizing: vCPU, Memory, Storage, Edition."""
     svc_code_map = {
         'Amazon RDS for SQL Server':    ('amazonRDS', 'rds_sqlserver'),
         'Amazon RDS for Oracle':        ('amazonRDS', 'rds_oracle'),
@@ -2104,13 +2135,21 @@ def _build_rds_service(svc_name, count, region, region_name):
         'Amazon Neptune':               ('amazonNeptune', 'neptune'),
     }
     svc_code, est_for = svc_code_map.get(svc_name, ('amazonRDS', 'rds'))
+    stor_disp = f'{total_storage_gb/1024:.1f} TB' if total_storage_gb >= 1024 else f'{round(total_storage_gb):,} GB'
+    desc = f'{count} database instances{edition_str}\n{total_vcpu} vCPU, {total_mem_gb:.0f} GB RAM, {stor_disp} storage'
+    config = f'{count} instances, {total_vcpu} vCPU, {total_mem_gb:.0f} GB RAM, {stor_disp} storage'
     return {
         'serviceCode': svc_code, 'region': region, 'estimateFor': est_for,
-        'version': '0.0.1', 'description': f'{count} database instances - {svc_name}',
+        'version': '0.0.1', 'description': desc,
         'serviceName': svc_name, 'regionName': region_name,
         'serviceCost': {'monthly': 0, 'upfront': 0},
-        'configSummary': f'{count} db.m5.large Multi-AZ instances',
-        'calculationComponents': {'instanceCount': _ev(str(count))},
+        'configSummary': config,
+        'calculationComponents': {
+            'instanceCount': _ev(str(count)),
+            'totalVcpu': _ev(str(total_vcpu)),
+            'totalMemoryGb': _ev(str(round(total_mem_gb))),
+            'totalStorageGb': _ev(str(round(total_storage_gb))),
+        },
     }
 
 
@@ -2146,13 +2185,18 @@ def _build_calculator_payload(estimate_name, scenario_key, region, instances,
     """
     region_name = _calc_region_name(region)
 
-    vm_count = len(instances)
-    _top  = top_group_name or f'Rehost ARR {scenario_key.replace("_"," ").title()}'
-    _ec2g = ec2_group_name or f'{vm_count} EC2 Servers'
+    # Separate instances by service type
+    ec2_instances = [i for i in instances if i.get('service_type', 'ec2') == 'ec2']
+    db_instances  = [i for i in instances if i.get('service_type') == 'db']
+    vdi_instances = [i for i in instances if i.get('service_type') == 'vdi']
 
-    # Group VMs by app_name (= Group column from input = bulk sheet col B)
+    ec2_count = len(ec2_instances)
+    _top  = top_group_name or f'Rehost ARR {scenario_key.replace("_"," ").title()}'
+    _ec2g = ec2_group_name or f'{ec2_count} EC2 Servers'
+
+    # Group EC2-only VMs by app_name (= Group column from input = bulk sheet col B)
     grouped = {}
-    for inst in instances:
+    for inst in ec2_instances:
         grp = str(inst.get('app_name') or 'Rehost').strip() or 'Rehost'
         grouped.setdefault(grp, []).append(inst)
 
@@ -2213,17 +2257,27 @@ def _build_calculator_payload(estimate_name, scenario_key, region, instances,
                 'totalCost':     {'monthly': 0, 'upfront': 0},
             }
 
-    # ── Database Services group ──────────────────────────────────────────
+    # ── Database Services group (sized from source) ────────────────────────
     db_services_agg = {}
-    for inst in instances:
+    db_sizing = {}  # svc_name → {vcpu, mem, storage}
+    for inst in db_instances:
         ds = inst.get('detected_service')
-        st = inst.get('service_type', 'ec2')
-        if st == 'db' and ds:
+        if ds:
             db_services_agg[ds] = db_services_agg.get(ds, 0) + 1
+            if ds not in db_sizing:
+                db_sizing[ds] = {'vcpu': 0, 'mem': 0.0, 'storage': 0.0}
+            db_sizing[ds]['vcpu'] += int(inst.get('source_vcpu', 0) or 0)
+            db_sizing[ds]['mem']  += float(inst.get('source_mem', 0) or 0)
+            db_sizing[ds]['storage'] += float(inst.get('ebs_gb', 0) or 0)
     if db_services_agg:
         db_svcs = {}
         for svc_name, count in db_services_agg.items():
-            db_svcs[_calc_new_id('RDS')] = _build_rds_service(svc_name, count, region, region_name)
+            sz = db_sizing.get(svc_name, {})
+            db_svcs[_calc_new_id('RDS')] = _build_rds_service(
+                svc_name, count, region, region_name,
+                total_vcpu=sz.get('vcpu', 0),
+                total_mem_gb=sz.get('mem', 0),
+                total_storage_gb=sz.get('storage', 0))
         top_children[_calc_new_id('DatabaseGroup')] = {
             'name': 'Database Services',
             'services': db_svcs,
@@ -2234,10 +2288,9 @@ def _build_calculator_payload(estimate_name, scenario_key, region, instances,
 
     # ── WorkSpaces Services group ────────────────────────────────────────
     vdi_services_agg = {}
-    for inst in instances:
+    for inst in vdi_instances:
         ds = inst.get('detected_service')
-        st = inst.get('service_type', 'ec2')
-        if st == 'vdi' and ds:
+        if ds:
             vdi_services_agg[ds] = vdi_services_agg.get(ds, 0) + 1
     if vdi_services_agg:
         vdi_svcs = {}
@@ -2366,7 +2419,17 @@ def generate_calculator_estimate(client_id, run_id):
 
     # Group structure from run — mirrors what the bulk sheet creates
     suggested_top_group = run.get('suggested_top_group') or run.get('summary', {}).get('suggested_top_group') or f'{client_name} Rehost ARR'
-    ec2_group_name      = run.get('ec2_group_name')      or run.get('summary', {}).get('ec2_group_name')      or f'{len(vm_snapshot)} EC2 Servers'
+    _snap_ec2_count     = sum(1 for v in vm_snapshot if v.get('service_type', 'ec2') == 'ec2')
+    ec2_group_name      = run.get('ec2_group_name')      or run.get('summary', {}).get('ec2_group_name')      or f'{_snap_ec2_count} EC2 Servers'
+
+    # Validate region service availability
+    smc_hierarchy = run.get('summary', {}).get('smc_hierarchy', {})
+    if smc_hierarchy:
+        flat_svcs = [{'Service': s['name'], 'Service Group': grp}
+                     for grp, svcs in smc_hierarchy.items() for s in svcs]
+        region_warns = validate_region_services(region, flat_svcs)
+        if region_warns:
+            return jsonify({'error': 'Region validation failed: ' + '; '.join(region_warns)}), 400
 
     # Build scenario labels from the run's actual purchase_key
     run_pk = run.get('purchase_key', '3yr_no_upfront')
@@ -3217,6 +3280,8 @@ def handle_start_run(data):
                     'app_name':              _app_name,
                     'service_type':          _svc_type,
                     'detected_service':      _detected_svc,
+                    'source_vcpu':           int(row.get('vCPU', 0) or 0),
+                    'source_mem':            float(row.get('Memory', 0) or 0),
                 })
 
             # ── Cross-validation ──────────────────────────────────────────────
